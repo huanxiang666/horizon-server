@@ -7,6 +7,9 @@ jobs:
   build:
     runs-on: windows-latest
     timeout-minutes: 150
+    env:
+      CARGO_INCREMENTAL: '0'
+      HORIZON_VERSION: 'dev-build'
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -14,19 +17,46 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Build server, engine and preparer
+      - name: Build all release programs
         shell: pwsh
-        run: cargo build --release -p horizon-server -p horizon-prepare -p horizon-game
-        env:
-          CARGO_INCREMENTAL: '0'
+        run: cargo build --release --locked -p horizon-official --bin horizon-official -p horizon-client-lib --bin horizon-ctl -p horizon-prepare --bin horizon-prepare -p horizon-server --bin horizon-server
 
-      - name: Upload binaries
+      - name: The official game under its player-facing name
+        shell: pwsh
+        run: Copy-Item target/release/horizon-official.exe target/release/horizon-client.exe -Force
+
+      - name: Build the shared wasm std
+        shell: pwsh
+        run: |
+          cargo run --locked -p cargo-horizon-mod -- wasm-std wasm-std/horizon-wasm-std.wasm
+          Copy-Item wasm-std/horizon-wasm-std.wasm target/release/
+
+      - name: Take the exporters from the official Nightly
+        shell: pwsh
+        run: |
+          curl.exe -sSL -o nightly.zip https://github.com/horizon-rust/horizon/releases/download/nightly/horizon-windows-x64.zip
+          Expand-Archive nightly.zip -DestinationPath nightly -Force
+          Copy-Item nightly/horizon-windows-x64/exporters $PWD -Recurse -Force
+
+      - name: Package (official xtask packager)
+        shell: pwsh
+        run: cargo run --locked -p xtask -- package target/release/horizon-client.exe dist/horizon-windows-x64
+
+      - name: Fetch Microsoft DXC
+        shell: pwsh
+        run: python tools/ci/fetch_dxc.py dist/horizon-windows-x64
+
+      - name: Smoke test
+        shell: pwsh
+        run: |
+          dist/horizon-windows-x64/horizon-server.exe --help
+          dist/horizon-windows-x64/horizon-prepare.exe --help
+          Copy-Item setup-server.ps1 dist/horizon-windows-x64/ -ErrorAction SilentlyContinue
+
+      - name: Upload the complete server folder
         uses: actions/upload-artifact@v4
         with:
           name: horizon-server-win-x64
-          path: |
-            target/release/horizon-server.exe
-            target/release/horizon-prepare.exe
-            target/release/horizon-client.exe
+          path: dist/horizon-windows-x64
           if-no-files-found: error
           retention-days: 30
