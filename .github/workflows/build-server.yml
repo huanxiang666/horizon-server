@@ -28,6 +28,7 @@ jobs:
       - name: Build the shared wasm std
         shell: pwsh
         run: |
+          New-Item -ItemType Directory -Force -Path wasm-std | Out-Null
           cargo run --locked -p cargo-horizon-mod -- wasm-std wasm-std/horizon-wasm-std.wasm
           Copy-Item wasm-std/horizon-wasm-std.wasm target/release/
 
