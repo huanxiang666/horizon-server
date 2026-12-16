@@ -5,7 +5,19 @@ on:
 
 jobs:
   build:
-    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            artifact: horizon-server-win-x64
+            dir: dist/horizon-windows-x64
+            exe: .exe
+          - os: ubuntu-latest
+            artifact: horizon-server-linux-x64
+            dir: dist/horizon-linux-x64
+            exe: ''
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 150
     env:
       CARGO_INCREMENTAL: '0'
@@ -17,47 +29,57 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Linux audio and udev headers
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev libudev-dev
+
       - name: Build all release programs
-        shell: pwsh
+        shell: bash
         run: cargo build --release --locked -p horizon-official --bin horizon-official -p horizon-client-lib --bin horizon-ctl -p horizon-prepare --bin horizon-prepare -p horizon-server --bin horizon-server
 
       - name: The official game under its player-facing name
-        shell: pwsh
-        run: Copy-Item target/release/horizon-official.exe target/release/horizon-client.exe -Force
+        shell: bash
+        run: cp -f target/release/horizon-official${{ matrix.exe }} target/release/horizon-client${{ matrix.exe }}
 
       - name: Build the shared wasm std
-        shell: pwsh
+        shell: bash
         run: |
-          New-Item -ItemType Directory -Force -Path wasm-std | Out-Null
+          mkdir -p wasm-std
           cargo run --locked -p cargo-horizon-mod -- wasm-std wasm-std/horizon-wasm-std.wasm
-          Copy-Item wasm-std/horizon-wasm-std.wasm target/release/
+          cp wasm-std/horizon-wasm-std.wasm target/release/
 
       - name: Take the exporters from the official Nightly
-        shell: pwsh
+        shell: bash
         run: |
-          curl.exe -sSL -o nightly.zip https://github.com/horizon-rust/horizon/releases/download/nightly/horizon-windows-x64.zip
-          Expand-Archive nightly.zip -DestinationPath nightly -Force
-          Copy-Item nightly/horizon-windows-x64/exporters $PWD -Recurse -Force
+          curl -sSL -o nightly.zip https://github.com/horizon-rust/horizon/releases/download/nightly/horizon-windows-x64.zip
+          mkdir -p nightly
+          if command -v unzip >/dev/null 2>&1; then unzip -q nightly.zip -d nightly; else python -m zipfile -e nightly.zip nightly/; fi
+          cp -R nightly/horizon-windows-x64/exporters .
 
       - name: Package (official xtask packager)
-        shell: pwsh
-        run: cargo run --locked -p xtask -- package target/release/horizon-client.exe dist/horizon-windows-x64
+        shell: bash
+        run: cargo run --locked -p xtask -- package target/release/horizon-client${{ matrix.exe }} ${{ matrix.dir }}
 
       - name: Fetch Microsoft DXC
-        shell: pwsh
-        run: python tools/ci/fetch_dxc.py dist/horizon-windows-x64
+        if: runner.os == 'Windows'
+        shell: bash
+        run: python tools/ci/fetch_dxc.py ${{ matrix.dir }}
 
       - name: Smoke test
-        shell: pwsh
+        shell: bash
         run: |
-          dist/horizon-windows-x64/horizon-server.exe --help
-          dist/horizon-windows-x64/horizon-prepare.exe --help
-          Copy-Item setup-server.ps1 dist/horizon-windows-x64/ -ErrorAction SilentlyContinue
+          ${{ matrix.dir }}/horizon-server${{ matrix.exe }} --help
+          ${{ matrix.dir }}/horizon-prepare${{ matrix.exe }} --help
+
+      - name: Bundle the deploy script
+        if: runner.os == 'Windows'
+        shell: bash
+        run: cp setup-server.ps1 ${{ matrix.dir }}/ || true
 
       - name: Upload the complete server folder
         uses: actions/upload-artifact@v4
         with:
-          name: horizon-server-win-x64
-          path: dist/horizon-windows-x64
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.dir }}
           if-no-files-found: error
           retention-days: 30
