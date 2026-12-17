@@ -78,6 +78,7 @@ struct Session {
     deadline: Instant,
     map_id: Option<i32>,
     code: Option<String>,
+    saved_inventory: Option<Vec<(u32, ItemStack)>>,
     saved_slot: Option<Option<ItemStack>>,
     saved_selected: Option<usize>,
     captcha_failures: u8,
@@ -406,17 +407,18 @@ fn issue_captcha(
         .sessions
         .get(&uuid)
         .ok_or_else(|| "登录会话已结束".to_string())?;
-    let (saved_slot, saved_selected) = if session.saved_slot.is_some() {
-        (session.saved_slot.clone(), session.saved_selected)
-    } else {
-        let previous = player.inventory_slots(host).and_then(|slots| {
-            slots
-                .into_iter()
-                .find(|(slot, _)| *slot == MAP_SLOT)
-                .map(|(_, stack)| stack)
-        });
-        (Some(previous), player.selected_slot(host))
-    };
+    let (saved_slot, saved_selected) =
+        if session.saved_inventory.is_some() || session.saved_slot.is_some() {
+            (session.saved_slot.clone(), session.saved_selected)
+        } else {
+            let previous = player.inventory_slots(host).and_then(|slots| {
+                slots
+                    .into_iter()
+                    .find(|(slot, _)| *slot == MAP_SLOT)
+                    .map(|(_, stack)| stack)
+            });
+            (Some(previous), player.selected_slot(host))
+        };
     player
         .set_inventory_slot(host, MAP_SLOT, Some(stack))
         .map_err(|error| format!("发放验证码地图物品失败: {error:?}"))?;
@@ -433,13 +435,29 @@ fn issue_captcha(
     Ok(())
 }
 
-fn restore_map(
+fn restore_inventory(
     host: &mut dyn ServerHost,
     player: PlayerRef,
+    saved_inventory: Option<Vec<(u32, ItemStack)>>,
     saved_slot: Option<Option<ItemStack>>,
     saved_selected: Option<usize>,
 ) {
-    if let Some(stack) = saved_slot
+    if let Some(items) = saved_inventory {
+        if let Err(error) = player.set_inventory_slot(host, MAP_SLOT, None) {
+            log::warn!(
+                "auth: could not clear temporary map for {}: {error:?}",
+                player.uuid()
+            );
+        }
+        for (slot, stack) in items {
+            if let Err(error) = player.set_inventory_slot(host, slot, Some(stack)) {
+                log::warn!(
+                    "auth: could not restore inventory slot {slot} for {}: {error:?}",
+                    player.uuid()
+                );
+            }
+        }
+    } else if let Some(stack) = saved_slot
         && let Err(error) = player.set_inventory_slot(host, MAP_SLOT, stack)
     {
         log::warn!(
@@ -477,35 +495,68 @@ pub fn player_logged_in(
     };
     if trusted_bedrock {
         let mut state = auth.lock().unwrap_or_else(|poison| poison.into_inner());
-        if let Some(old) = state.sessions.remove(&event.player) {
+        ensure_accounts(host, &mut state);
+        let key = normalize_name(event.name);
+        let collides_with_local_account = state.load_error.is_some()
+            || state
+                .accounts
+                .as_ref()
+                .is_some_and(|accounts| accounts.accounts.contains_key(&key));
+        if !collides_with_local_account {
+            if let Some(old) = state.sessions.remove(&event.player) {
+                drop(state);
+                restore_inventory(
+                    host,
+                    player,
+                    old.saved_inventory,
+                    old.saved_slot,
+                    old.saved_selected,
+                );
+                state = auth.lock().unwrap_or_else(|poison| poison.into_inner());
+            }
+            state.sessions.insert(
+                event.player,
+                Session {
+                    phase: Phase::Authenticated,
+                    deadline: Instant::now() + SESSION_TIMEOUT,
+                    map_id: None,
+                    code: None,
+                    saved_inventory: None,
+                    saved_slot: None,
+                    saved_selected: None,
+                    captcha_failures: 0,
+                    password_failures: 0,
+                },
+            );
             drop(state);
-            restore_map(host, player, old.saved_slot, old.saved_selected);
-            state = auth.lock().unwrap_or_else(|poison| poison.into_inner());
+            send(player, host, "Floodgate 身份验证通过，欢迎进入服务器。");
+            return;
         }
-        state.sessions.insert(
-            event.player,
-            Session {
-                phase: Phase::Authenticated,
-                deadline: Instant::now() + SESSION_TIMEOUT,
-                map_id: None,
-                code: None,
-                saved_slot: None,
-                saved_selected: None,
-                captcha_failures: 0,
-                password_failures: 0,
-            },
-        );
-        drop(state);
-        send(player, host, "Floodgate 身份验证通过，欢迎进入服务器。");
-        return;
     }
     let mut state = auth.lock().unwrap_or_else(|poison| poison.into_inner());
     ensure_accounts(host, &mut state);
     if let Some(old) = state.sessions.remove(&event.player) {
         drop(state);
-        restore_map(host, player, old.saved_slot, old.saved_selected);
+        restore_inventory(
+            host,
+            player,
+            old.saved_inventory,
+            old.saved_slot,
+            old.saved_selected,
+        );
         state = auth.lock().unwrap_or_else(|poison| poison.into_inner());
     }
+    let saved_inventory = match player.take_inventory(host) {
+        Ok(items) => Some(items),
+        Err(error) => {
+            log::warn!(
+                "auth: could not take inventory for {}: {error:?}",
+                player.uuid()
+            );
+            None
+        }
+    };
+    let saved_selected = player.selected_slot(host);
     let key = normalize_name(event.name);
     let phase = if state.load_error.is_some() {
         Phase::RegisterPending
@@ -523,8 +574,9 @@ pub fn player_logged_in(
         deadline: Instant::now() + SESSION_TIMEOUT,
         map_id: None,
         code: None,
+        saved_inventory,
         saved_slot: None,
-        saved_selected: None,
+        saved_selected,
         captcha_failures: 0,
         password_failures: 0,
     };
@@ -568,17 +620,21 @@ pub fn player_leaving(
     host: &mut dyn ServerHost,
     event: &mut PlayerLeavingEvent<'_>,
 ) {
-    let (saved_slot, saved_selected) = {
+    let (saved_inventory, saved_slot, saved_selected) = {
         let mut state = auth.lock().unwrap_or_else(|poison| poison.into_inner());
         let Some(session) = state.sessions.get_mut(&event.player) else {
             return;
         };
         session.map_id = None;
         session.code = None;
-        (session.saved_slot.take(), session.saved_selected.take())
+        (
+            session.saved_inventory.take(),
+            session.saved_slot.take(),
+            session.saved_selected.take(),
+        )
     };
     if let Some(player) = host.player(event.player) {
-        restore_map(host, player, saved_slot, saved_selected);
+        restore_inventory(host, player, saved_inventory, saved_slot, saved_selected);
     }
 }
 
@@ -606,11 +662,12 @@ pub fn server_tick(
         let Some(session) = state.sessions.remove(&uuid) else {
             continue;
         };
+        let saved_inventory = session.saved_inventory;
         let saved_slot = session.saved_slot;
         let saved_selected = session.saved_selected;
         drop(state);
         if let Some(player) = host.player(uuid) {
-            restore_map(host, player, saved_slot, saved_selected);
+            restore_inventory(host, player, saved_inventory, saved_slot, saved_selected);
             match player.disconnect(
                 host,
                 Text::literal("登录超时（60 秒），请重新连接并完成登录。"),
@@ -791,12 +848,16 @@ fn handle_login(
         let Some(session) = state.sessions.get_mut(&uuid) else {
             return;
         };
+        let saved_inventory = session.saved_inventory.take();
+        let saved_slot = session.saved_slot.take();
+        let saved_selected = session.saved_selected.take();
         session.phase = Phase::Authenticated;
         session.password_failures = 0;
         session.captcha_failures = 0;
         session.code = None;
         session.map_id = None;
         drop(state);
+        restore_inventory(host, player, saved_inventory, saved_slot, saved_selected);
         send(player, host, "登录成功，欢迎回来。");
     } else {
         let Some(session) = state.sessions.get_mut(&uuid) else {
@@ -983,6 +1044,7 @@ fn handle_captcha(
     let Some(session) = state.sessions.get_mut(&uuid) else {
         return;
     };
+    let saved_inventory = session.saved_inventory.take();
     let saved_slot = session.saved_slot.take();
     let saved_selected = session.saved_selected.take();
     session.phase = Phase::Authenticated;
@@ -991,7 +1053,7 @@ fn handle_captcha(
     session.captcha_failures = 0;
     session.password_failures = 0;
     drop(state);
-    restore_map(host, player, saved_slot, saved_selected);
+    restore_inventory(host, player, saved_inventory, saved_slot, saved_selected);
     send(
         player,
         host,

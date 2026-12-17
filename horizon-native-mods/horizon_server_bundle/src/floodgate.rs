@@ -12,7 +12,7 @@ const HEADER: &[u8] = b"^Floodgate^>";
 const KEY_LEN: usize = 16;
 const IV_LEN: usize = 12;
 const TAG_LEN: usize = 16;
-const TRUST_TTL: Duration = Duration::from_secs(15);
+const TRUST_TTL: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug)]
 pub struct TrustedBedrock {
