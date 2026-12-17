@@ -1,4 +1,4 @@
-﻿#requires -Version 5.1
+#requires -Version 5.1
 [CmdletBinding()]
 param(
     [string]$MinecraftDir = "$env:APPDATA\.minecraft",
@@ -101,8 +101,8 @@ bedrock:
   transport: nethernet
 java:
   address: 127.0.0.1
-  port: 25565
-  auth-type: offline
+  port: 25566
+  auth-type: floodgate
 motd:
   primary-motd: "Horizon Server"
   secondary-motd: "Bedrock + Java"

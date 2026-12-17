@@ -1,4 +1,4 @@
-﻿#requires -Version 5.1
+#requires -Version 5.1
 [CmdletBinding()]
 param([switch]$NoApply)
 $ErrorActionPreference = 'Stop'
@@ -67,8 +67,7 @@ Start-Managed 'viaproxy' $java $viaArgs $viaJar.DirectoryName
 $lan = Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notmatch '^(127|169\.254)' } | Select-Object -First 1 -ExpandProperty IPAddress
 Write-Host ''
 Write-Host '连接地址（本机测试请把 IP 换成 127.0.0.1）：' -ForegroundColor Cyan
-Write-Host "  Java 26.3       ${lan}:$($c.javaPort)"
-Write-Host "  Java 1.7.2~26.4 ${lan}:$($c.legacyJavaPort)"
-Write-Host "  Bedrock        ${lan}:$($c.bedrockPort)"
+Write-Host "  Java 1.7.2~26.4 ${lan}:$($c.javaPort)（统一跨版本入口）"
+Write-Host "  Bedrock          ${lan}:$($c.bedrockPort)"
 if ($c.publicAddress) { Write-Host "  对外地址       $($c.publicAddress)" }
 Write-Host '停止服务：运行 停止服务器.ps1'
