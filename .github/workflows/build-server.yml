@@ -1,0 +1,86 @@
+name: build-server
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            artifact: horizon-server-win-x64
+            dir: dist/horizon-windows-x64
+            exe: .exe
+          - os: ubuntu-latest
+            artifact: horizon-server-linux-x64
+            dir: dist/horizon-linux-x64
+            exe: ''
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 150
+    env:
+      CARGO_INCREMENTAL: '0'
+      HORIZON_VERSION: 'dev-build'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Linux audio and udev headers
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev libudev-dev
+
+      - name: Build all release programs
+        shell: bash
+        run: cargo build --release --locked -p horizon-official --bin horizon-official -p horizon-client-lib --bin horizon-ctl -p horizon-prepare --bin horizon-prepare -p horizon-server --bin horizon-server
+
+      - name: The official game under its player-facing name
+        shell: bash
+        run: cp -f target/release/horizon-official${{ matrix.exe }} target/release/horizon-client${{ matrix.exe }}
+
+      - name: Build the shared wasm std
+        shell: bash
+        run: |
+          mkdir -p wasm-std
+          cargo run --locked -p cargo-horizon-mod -- wasm-std wasm-std/horizon-wasm-std.wasm
+          cp wasm-std/horizon-wasm-std.wasm target/release/
+
+      - name: Take the exporters from the official Nightly
+        shell: bash
+        run: |
+          curl -sSL -o nightly.zip https://github.com/horizon-rust/horizon/releases/download/nightly/horizon-windows-x64.zip
+          mkdir -p nightly
+          if command -v unzip >/dev/null 2>&1; then unzip -q nightly.zip -d nightly; else python -m zipfile -e nightly.zip nightly/; fi
+          cp -R nightly/horizon-windows-x64/exporters .
+
+      - name: Package (official xtask packager)
+        shell: bash
+        run: cargo run --locked -p xtask -- package target/release/horizon-client${{ matrix.exe }} ${{ matrix.dir }}
+
+      - name: Fetch Microsoft DXC
+        if: runner.os == 'Windows'
+        shell: bash
+        run: python tools/ci/fetch_dxc.py ${{ matrix.dir }}
+
+      - name: Smoke test
+        shell: bash
+        run: |
+          ${{ matrix.dir }}/horizon-server${{ matrix.exe }} --help
+          ${{ matrix.dir }}/horizon-prepare${{ matrix.exe }} --help
+
+      - name: Bundle the deploy scripts and beginner guide
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          cp setup-server.ps1 开服配置.json 应用配置.ps1 启动服务器.ps1 停止服务器.ps1 制作离线包.ps1 新手开服说明.md ${{ matrix.dir }}/
+
+      - name: Upload the complete server folder
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.dir }}
+          if-no-files-found: error
+          retention-days: 30
