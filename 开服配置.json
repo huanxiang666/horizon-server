@@ -3,7 +3,6 @@
   "bedrockMotd": "手机基岩版也能进",
   "serverName": "Horizon Server",
   "javaPort": 25565,
-  "legacyJavaPort": 25568,
   "bedrockPort": 19132,
   "ipv6": true,
   "onlineMode": false,
