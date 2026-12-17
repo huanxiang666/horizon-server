@@ -1,0 +1,600 @@
+//! TPA and home commands for authenticated players.
+
+use crate::auth::{AuthState, is_authenticated};
+use mod_api::{
+    Command, ConfigFileError, ConfigPath, Flow, PlayerLeavingEvent, PlayerLoggedOutEvent,
+    PlayerRef, RegisteredPlayerCommandEvent, ServerHost, ServerTickEvent, ServerTickPhase, Text,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+const HOMES_FILE: &str = "homes.json";
+const HOME_LIMIT: usize = 7;
+const HOME_NAME_MAX: usize = 16;
+const TPA_TTL: Duration = Duration::from_secs(60);
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Home {
+    dimension: String,
+    pos: [f64; 3],
+    rotation: Option<[f32; 2]>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct HomesFile {
+    #[serde(default = "default_version")]
+    version: u32,
+    #[serde(default)]
+    players: BTreeMap<String, BTreeMap<String, Home>>,
+}
+
+impl Default for HomesFile {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            players: BTreeMap::new(),
+        }
+    }
+}
+
+fn default_version() -> u32 {
+    1
+}
+
+#[derive(Clone, Debug)]
+struct TpaRequest {
+    from: u128,
+    from_name: String,
+    to: u128,
+    here: bool,
+    expires: Instant,
+}
+
+#[derive(Debug)]
+pub struct EssentialsState {
+    homes: Option<HomesFile>,
+    load_error: Option<String>,
+    tpa: Vec<TpaRequest>,
+}
+
+impl Default for EssentialsState {
+    fn default() -> Self {
+        Self {
+            homes: None,
+            load_error: None,
+            tpa: Vec::new(),
+        }
+    }
+}
+
+impl EssentialsState {
+    fn ensure_homes(&mut self, host: &mut dyn ServerHost) {
+        if self.homes.is_some() || self.load_error.is_some() {
+            return;
+        }
+        match load_homes(host) {
+            Ok(file) => self.homes = Some(file),
+            Err(error) => {
+                log::error!("essentials: {error}");
+                self.load_error = Some(error);
+            }
+        }
+    }
+}
+
+fn lock(state: &Mutex<EssentialsState>) -> std::sync::MutexGuard<'_, EssentialsState> {
+    state.lock().unwrap_or_else(|poison| poison.into_inner())
+}
+
+fn player_key(player: PlayerRef) -> String {
+    format!("{:032x}", player.uuid())
+}
+
+fn send(player: PlayerRef, host: &mut dyn ServerHost, line: impl Into<String>) {
+    match player.tell(host, Text::literal(line)) {
+        Ok(true) => {}
+        Ok(false) => log::warn!("essentials: player {} went offline", player.uuid()),
+        Err(error) => log::warn!("essentials: message to {} failed: {error}", player.uuid()),
+    }
+}
+
+fn load_homes(host: &mut dyn ServerHost) -> Result<HomesFile, String> {
+    let path = ConfigPath::new(HOMES_FILE).map_err(|error| error.to_string())?;
+    match host.world_data_files().read(&path) {
+        Ok(bytes) => {
+            let mut file: HomesFile = serde_json::from_slice(&bytes)
+                .map_err(|error| format!("家数据格式错误: {error}"))?;
+            if file.version == 0 {
+                file.version = 1;
+            }
+            if file.version != 1 {
+                return Err(format!("不支持的家数据版本: {}", file.version));
+            }
+            Ok(file)
+        }
+        Err(ConfigFileError::NotFound) => Ok(HomesFile::default()),
+        Err(error) => Err(format!("读取家数据失败: {error}")),
+    }
+}
+
+fn save_homes(host: &mut dyn ServerHost, file: &HomesFile) -> Result<(), String> {
+    let path = ConfigPath::new(HOMES_FILE).map_err(|error| error.to_string())?;
+    let bytes = serde_json::to_vec_pretty(file).map_err(|error| error.to_string())?;
+    host.world_data_files()
+        .write(&path, &bytes)
+        .map_err(|error| format!("保存家数据失败: {error}"))
+}
+
+fn normalize_home_name(name: Option<&str>) -> Result<String, String> {
+    let name = name.unwrap_or("home").trim().to_ascii_lowercase();
+    if name.is_empty() || name.len() > HOME_NAME_MAX {
+        return Err(format!("家名称长度必须为 1～{HOME_NAME_MAX} 个字符"));
+    }
+    if !name
+        .chars()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+    {
+        return Err("家名称只能包含字母、数字、下划线和连字符".to_string());
+    }
+    Ok(name)
+}
+
+fn is_authenticated_player(auth: &Mutex<AuthState>, player: PlayerRef) -> bool {
+    is_authenticated(auth, player.uuid())
+}
+
+pub fn register_commands(event: &mut mod_api::RegisterCommandsEvent<'_>) {
+    event.commands.extend([
+        Command::new("tpa <player:player>"),
+        Command::new("tpahere <player:player>"),
+        Command::new("tpaccept [player:player]"),
+        Command::new("tpdeny [player:player]"),
+        Command::new("sethome [name:word]"),
+        Command::new("home [name:word]"),
+        Command::new("delhome [name:word]"),
+        Command::new("homes"),
+    ]);
+}
+
+fn split_command(raw: &str) -> (&str, Vec<&str>) {
+    let mut parts = raw.trim_start_matches('/').split_whitespace();
+    (parts.next().unwrap_or(""), parts.collect())
+}
+
+fn is_essentials_command(root: &str) -> bool {
+    matches!(
+        root,
+        "tpa" | "tpahere" | "tpaccept" | "tpdeny" | "sethome" | "home" | "delhome" | "homes"
+    )
+}
+
+pub fn registered_player_command(
+    auth: &Mutex<AuthState>,
+    state: &Mutex<EssentialsState>,
+    host: &mut dyn ServerHost,
+    event: &mut RegisteredPlayerCommandEvent<'_>,
+) -> Flow {
+    let (root, args) = split_command(event.raw);
+    if !is_essentials_command(root) {
+        return Flow::Continue;
+    }
+    event.cancelled = true;
+    if !is_authenticated_player(auth, event.player) {
+        send(event.player, host, "请先完成登录后再使用该命令。");
+        return Flow::Cancel;
+    }
+    match root {
+        "tpa" => handle_tpa(auth, state, host, event.player, &args, false),
+        "tpahere" => handle_tpa(auth, state, host, event.player, &args, true),
+        "tpaccept" => handle_accept(state, host, event.player, &args),
+        "tpdeny" => handle_deny(state, host, event.player, &args),
+        "sethome" => handle_sethome(state, host, event.player, &args),
+        "home" => handle_home(state, host, event.player, &args),
+        "delhome" => handle_delhome(state, host, event.player, &args),
+        "homes" => handle_homes(state, host, event.player, &args),
+        _ => {}
+    }
+    Flow::Cancel
+}
+
+fn handle_tpa(
+    auth: &Mutex<AuthState>,
+    state: &Mutex<EssentialsState>,
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+    args: &[&str],
+    here: bool,
+) {
+    if args.len() != 1 {
+        send(
+            player,
+            host,
+            if here {
+                "用法：/tpahere <玩家>"
+            } else {
+                "用法：/tpa <玩家>"
+            },
+        );
+        return;
+    }
+    let Some(target) = host.players().player_by_name(args[0]) else {
+        send(player, host, "目标玩家不在线。");
+        return;
+    };
+    if target.uuid() == player.uuid() {
+        send(player, host, "不能向自己发送传送请求。");
+        return;
+    }
+    if !is_authenticated_player(auth, target) {
+        send(player, host, "目标玩家尚未完成登录。");
+        return;
+    }
+    let from_name = player.name(host).unwrap_or_else(|| "?".to_string());
+    let target_name = target.name(host).unwrap_or_else(|| "?".to_string());
+    let mut state = lock(state);
+    state
+        .tpa
+        .retain(|request| !(request.from == player.uuid() && request.to == target.uuid()));
+    state.tpa.push(TpaRequest {
+        from: player.uuid(),
+        from_name: from_name.clone(),
+        to: target.uuid(),
+        here,
+        expires: Instant::now() + TPA_TTL,
+    });
+    drop(state);
+    send(player, host, format!("已向 {target_name} 发送传送请求。"));
+    let action = if here {
+        "传送到你这里"
+    } else {
+        "接受你的传送"
+    };
+    send(
+        target,
+        host,
+        format!(
+            "{from_name} 请求{action}。输入 /tpaccept {from_name} 或 /tpdeny {from_name}，60 秒内有效。"
+        ),
+    );
+}
+
+fn find_request_index(state: &EssentialsState, to: u128, from_name: Option<&str>) -> Option<usize> {
+    state.tpa.iter().rposition(|request| {
+        request.to == to
+            && from_name.is_none_or(|name| request.from_name.eq_ignore_ascii_case(name))
+    })
+}
+
+fn handle_accept(
+    state: &Mutex<EssentialsState>,
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+    args: &[&str],
+) {
+    if args.len() > 1 {
+        send(player, host, "用法：/tpaccept [玩家]");
+        return;
+    }
+    let request = {
+        let mut state = lock(state);
+        let Some(index) = find_request_index(&state, player.uuid(), args.first().copied()) else {
+            drop(state);
+            send(player, host, "没有等待你处理的传送请求。");
+            return;
+        };
+        state.tpa.remove(index)
+    };
+    let Some(from) = host.player(request.from) else {
+        send(player, host, "请求者已经离线。");
+        return;
+    };
+    let Some(to) = host.player(request.to) else {
+        send(player, host, "目标玩家已经离线。");
+        return;
+    };
+    let (mover, anchor) = if request.here { (to, from) } else { (from, to) };
+    let Some(dimension) = anchor.dimension(host) else {
+        send(player, host, "无法读取目标位置。");
+        return;
+    };
+    let Some(pos) = anchor.entity().position(host) else {
+        send(player, host, "无法读取目标位置。");
+        return;
+    };
+    let rotation = anchor.entity().rotation(host);
+    let moved = mover
+        .entity()
+        .teleport_to_level(host, &dimension.to_string(), pos, rotation);
+    if !moved {
+        send(player, host, "传送失败。");
+        return;
+    }
+    let player_name = player.name(host).unwrap_or_else(|| "玩家".to_string());
+    send(
+        player,
+        host,
+        format!("已接受 {} 的传送请求。", request.from_name),
+    );
+    send(
+        from,
+        host,
+        format!("{player_name} 已接受你的传送请求，正在处理传送。"),
+    );
+}
+
+fn handle_deny(
+    state: &Mutex<EssentialsState>,
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+    args: &[&str],
+) {
+    if args.len() > 1 {
+        send(player, host, "用法：/tpdeny [玩家]");
+        return;
+    }
+    let request = {
+        let mut state = lock(state);
+        let Some(index) = find_request_index(&state, player.uuid(), args.first().copied()) else {
+            drop(state);
+            send(player, host, "没有等待你处理的传送请求。");
+            return;
+        };
+        state.tpa.remove(index)
+    };
+    send(
+        player,
+        host,
+        format!("已拒绝 {} 的传送请求。", request.from_name),
+    );
+    if let Some(from) = host.player(request.from) {
+        send(from, host, "你的传送请求已被拒绝。");
+    }
+}
+
+fn capture_home(host: &mut dyn ServerHost, player: PlayerRef) -> Result<Home, String> {
+    let dimension = player
+        .dimension(host)
+        .ok_or_else(|| "无法读取当前维度".to_string())?;
+    let pos = player
+        .entity()
+        .position(host)
+        .ok_or_else(|| "无法读取当前位置".to_string())?;
+    if !pos.iter().all(|value| value.is_finite()) {
+        return Err("当前位置无效".to_string());
+    }
+    Ok(Home {
+        dimension: dimension.to_string(),
+        pos,
+        rotation: player.entity().rotation(host),
+    })
+}
+
+fn handle_sethome(
+    state: &Mutex<EssentialsState>,
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+    args: &[&str],
+) {
+    if args.len() > 1 {
+        send(player, host, "用法：/sethome [名称]");
+        return;
+    }
+    let name = match normalize_home_name(args.first().copied()) {
+        Ok(name) => name,
+        Err(error) => {
+            send(player, host, error);
+            return;
+        }
+    };
+    let home = match capture_home(host, player) {
+        Ok(home) => home,
+        Err(error) => {
+            send(player, host, error);
+            return;
+        }
+    };
+    let mut state = lock(state);
+    state.ensure_homes(host);
+    if let Some(error) = &state.load_error {
+        send(player, host, format!("家数据不可用：{error}"));
+        return;
+    }
+    let Some(mut file) = state.homes.clone() else {
+        send(player, host, "家数据不可用。");
+        return;
+    };
+    let homes = file.players.entry(player_key(player)).or_default();
+    if !homes.contains_key(&name) && homes.len() >= HOME_LIMIT {
+        send(player, host, format!("家数量已达上限（{HOME_LIMIT} 个）。"));
+        return;
+    }
+    homes.insert(name.clone(), home);
+    if let Err(error) = save_homes(host, &file) {
+        send(player, host, error);
+        return;
+    }
+    state.homes = Some(file);
+    drop(state);
+    send(player, host, format!("已设置家：{name}"));
+}
+
+fn handle_home(
+    state: &Mutex<EssentialsState>,
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+    args: &[&str],
+) {
+    if args.len() > 1 {
+        send(player, host, "用法：/home [名称]");
+        return;
+    }
+    let name = match normalize_home_name(args.first().copied()) {
+        Ok(name) => name,
+        Err(error) => {
+            send(player, host, error);
+            return;
+        }
+    };
+    let mut state = lock(state);
+    state.ensure_homes(host);
+    let Some(home) = state
+        .homes
+        .as_ref()
+        .and_then(|file| file.players.get(&player_key(player)))
+        .and_then(|homes| homes.get(&name))
+        .cloned()
+    else {
+        drop(state);
+        send(player, host, format!("没有找到家：{name}"));
+        return;
+    };
+    drop(state);
+    let moved = player
+        .entity()
+        .teleport_to_level(host, &home.dimension, home.pos, home.rotation);
+    if moved {
+        send(player, host, format!("已传送到家：{name}"));
+    } else {
+        send(player, host, "传送回家失败。");
+    }
+}
+
+fn handle_delhome(
+    state: &Mutex<EssentialsState>,
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+    args: &[&str],
+) {
+    if args.len() > 1 {
+        send(player, host, "用法：/delhome [名称]");
+        return;
+    }
+    let name = match normalize_home_name(args.first().copied()) {
+        Ok(name) => name,
+        Err(error) => {
+            send(player, host, error);
+            return;
+        }
+    };
+    let mut state = lock(state);
+    state.ensure_homes(host);
+    let Some(mut file) = state.homes.clone() else {
+        send(player, host, "家数据不可用。");
+        return;
+    };
+    let removed = file
+        .players
+        .get_mut(&player_key(player))
+        .and_then(|homes| homes.remove(&name));
+    if removed.is_none() {
+        send(player, host, format!("没有找到家：{name}"));
+        return;
+    }
+    if let Err(error) = save_homes(host, &file) {
+        send(player, host, error);
+        return;
+    }
+    state.homes = Some(file);
+    drop(state);
+    send(player, host, format!("已删除家：{name}"));
+}
+
+fn handle_homes(
+    state: &Mutex<EssentialsState>,
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+    args: &[&str],
+) {
+    if !args.is_empty() {
+        send(player, host, "用法：/homes");
+        return;
+    }
+    let mut state = lock(state);
+    state.ensure_homes(host);
+    let names: Vec<String> = state
+        .homes
+        .as_ref()
+        .and_then(|file| file.players.get(&player_key(player)))
+        .map(|homes| homes.keys().cloned().collect())
+        .unwrap_or_default();
+    drop(state);
+    if names.is_empty() {
+        send(player, host, "你还没有设置家，使用 /sethome [名称]。");
+    } else {
+        send(player, host, format!("你的家：{}", names.join("、")));
+    }
+}
+
+pub fn player_leaving(
+    auth: &Mutex<AuthState>,
+    state: &Mutex<EssentialsState>,
+    _host: &mut dyn ServerHost,
+    event: &mut PlayerLeavingEvent<'_>,
+) {
+    let _ = auth;
+    lock(state)
+        .tpa
+        .retain(|request| request.from != event.player && request.to != event.player);
+}
+
+pub fn player_logged_out(
+    _auth: &Mutex<AuthState>,
+    state: &Mutex<EssentialsState>,
+    _host: &mut dyn ServerHost,
+    event: &mut PlayerLoggedOutEvent<'_>,
+) {
+    lock(state)
+        .tpa
+        .retain(|request| request.from != event.player && request.to != event.player);
+}
+
+pub fn server_tick(
+    state: &Mutex<EssentialsState>,
+    host: &mut dyn ServerHost,
+    event: &mut ServerTickEvent<'_>,
+) {
+    if !matches!(event.phase, ServerTickPhase::ServerTickEnd { .. }) {
+        return;
+    }
+    let expired = {
+        let mut state = lock(state);
+        let now = Instant::now();
+        let mut expired = Vec::new();
+        state.tpa.retain(|request| {
+            if request.expires > now {
+                true
+            } else {
+                expired.push(request.clone());
+                false
+            }
+        });
+        expired
+    };
+    for request in expired {
+        if let Some(target) = host.player(request.to) {
+            send(
+                target,
+                host,
+                format!("{} 的传送请求已过期。", request.from_name),
+            );
+        }
+        if let Some(from) = host.player(request.from) {
+            send(from, host, "传送请求已过期。");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn home_names_are_normalized_and_validated() {
+        assert_eq!(normalize_home_name(None).unwrap(), "home");
+        assert_eq!(normalize_home_name(Some("Base_1")).unwrap(), "base_1");
+        assert!(normalize_home_name(Some("bad name")).is_err());
+        assert!(normalize_home_name(Some("")).is_err());
+    }
+}
