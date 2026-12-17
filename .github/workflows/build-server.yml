@@ -24,7 +24,7 @@ jobs:
       HORIZON_VERSION: 'dev-build'
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -78,7 +78,7 @@ jobs:
           cp setup-server.ps1 开服配置.json 应用配置.ps1 启动服务器.ps1 停止服务器.ps1 制作离线包.ps1 新手开服说明.md ${{ matrix.dir }}/
 
       - name: Upload the complete server folder
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.artifact }}
           path: ${{ matrix.dir }}
