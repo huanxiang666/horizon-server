@@ -1,0 +1,172 @@
+//! Native server services linked into `horizon-server-bundle`.
+#![forbid(unsafe_code)]
+
+mod auth;
+mod essentials;
+mod floodgate;
+
+use mod_api::__private::native::BuiltMod;
+use mod_api::{
+    AttackEntityEvent, BreakBlockEvent, EntityInteractEvent, Flow, Hooks, HostSide,
+    InteractionResult, LeftClickBlockEvent, PlayerCommandEvent, PlayerHandshakeEvent,
+    PlayerLeavingEvent, PlayerLoggedInEvent, PlayerLoggedOutEvent, PlayerMoveEvent,
+    PlayerSwitchHotbarSlotPreEvent, RegisterCommandsEvent, RegisteredPlayerCommandEvent,
+    RightClickBlockEvent, ServerChatEvent, ServerHost, ServerTickEvent, Side, UseItemOnBlockEvent,
+};
+use std::sync::Mutex;
+
+pub const ID: &str = "horizon_server_bundle";
+pub const VERSION: &str = "0.1.0";
+pub const BUILT: &[BuiltMod] = &[BuiltMod {
+    id: ID,
+    version: VERSION,
+    side: Side::Server,
+}];
+
+#[derive(Default)]
+pub struct ServerBundle {
+    auth: Mutex<auth::AuthState>,
+    essentials: Mutex<essentials::EssentialsState>,
+    floodgate: Mutex<floodgate::FloodgateState>,
+}
+
+#[mod_api::__subscriptions]
+impl Hooks for ServerBundle {
+    fn player_logged_in(&self, host: &mut dyn ServerHost, event: &mut PlayerLoggedInEvent<'_>) {
+        let address = host
+            .player(event.player)
+            .and_then(|player| player.address(host))
+            .unwrap_or_default();
+        let trusted = floodgate::consume(&self.floodgate, event.name, &address).is_some();
+        auth::player_logged_in(&self.auth, host, event, trusted);
+    }
+
+    fn player_handshake(
+        &self,
+        host: &mut dyn ServerHost,
+        event: &mut PlayerHandshakeEvent<'_>,
+    ) -> Flow {
+        floodgate::player_handshake(&self.floodgate, host, event)
+    }
+
+    fn player_logged_out(&self, host: &mut dyn ServerHost, event: &mut PlayerLoggedOutEvent<'_>) {
+        auth::player_logged_out(&self.auth, host, event);
+        essentials::player_logged_out(&self.auth, &self.essentials, host, event);
+    }
+
+    fn player_leaving(&self, host: &mut dyn ServerHost, event: &mut PlayerLeavingEvent<'_>) {
+        auth::player_leaving(&self.auth, host, event);
+        essentials::player_leaving(&self.auth, &self.essentials, host, event);
+    }
+
+    fn server_tick(&self, host: &mut dyn ServerHost, event: &mut ServerTickEvent<'_>) {
+        auth::server_tick(&self.auth, host, event);
+        essentials::server_tick(&self.essentials, host, event);
+    }
+
+    fn player_move(&self, host: &mut dyn ServerHost, event: &mut PlayerMoveEvent) -> Flow {
+        auth::player_move(&self.auth, host, event)
+    }
+
+    fn server_chat(&self, host: &mut dyn ServerHost, event: &mut ServerChatEvent<'_>) -> Flow {
+        auth::server_chat(&self.auth, host, event)
+    }
+
+    fn player_command(
+        &self,
+        host: &mut dyn ServerHost,
+        event: &mut PlayerCommandEvent<'_>,
+    ) -> Flow {
+        auth::player_command(&self.auth, host, event)
+    }
+
+    fn register_commands(&self, _host: &mut dyn ServerHost, event: &mut RegisterCommandsEvent<'_>) {
+        auth::register_commands(event);
+        essentials::register_commands(event);
+    }
+
+    fn registered_player_command(
+        &self,
+        host: &mut dyn ServerHost,
+        event: &mut RegisteredPlayerCommandEvent<'_>,
+    ) -> Flow {
+        let flow = auth::registered_player_command(&self.auth, host, event);
+        if matches!(flow, Flow::Cancel) {
+            return flow;
+        }
+        essentials::registered_player_command(&self.auth, &self.essentials, host, event)
+    }
+
+    fn break_block(&self, host: &mut dyn ServerHost, event: &mut BreakBlockEvent<'_>) -> Flow {
+        auth::break_block(&self.auth, host, event)
+    }
+
+    fn attack_entity(&self, host: &mut dyn ServerHost, event: &mut AttackEntityEvent<'_>) -> Flow {
+        auth::attack_entity(&self.auth, host, event)
+    }
+
+    fn right_click_block(&self, _host: HostSide<'_>, event: &mut RightClickBlockEvent<'_>) -> Flow {
+        auth::right_click_block(&self.auth, event)
+    }
+
+    fn use_item_on_block(&self, _host: HostSide<'_>, event: &mut UseItemOnBlockEvent<'_>) -> Flow {
+        auth::use_item_on_block(&self.auth, event)
+    }
+
+    fn left_click_block(&self, host: &mut dyn ServerHost, event: &mut LeftClickBlockEvent) -> Flow {
+        auth::left_click_block(&self.auth, host, event)
+    }
+
+    fn entity_interact(
+        &self,
+        host: HostSide<'_>,
+        event: &mut EntityInteractEvent<'_>,
+    ) -> Option<InteractionResult> {
+        auth::entity_interact(&self.auth, host, event)
+    }
+
+    fn player_switch_hotbar_slot_pre(
+        &self,
+        _host: &mut dyn ServerHost,
+        event: &mut PlayerSwitchHotbarSlotPreEvent,
+    ) -> Flow {
+        auth::player_switch_hotbar_slot_pre(&self.auth, event)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use horizon_mod_package::runtime::{PackageError, Runtime};
+    use std::path::{Path, PathBuf};
+
+    fn executable() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()
+            .expect("workspace root")
+            .join("horizon-engine")
+    }
+
+    #[test]
+    fn adjacent_package_matches_the_compiled_inventory() {
+        let runtime =
+            Runtime::load(&executable(), BUILT).expect("load the adjacent native package");
+        assert_eq!(runtime.packages().len(), 1);
+        assert_eq!(runtime.packages()[0].manifest.id, ID);
+        assert_eq!(runtime.packages()[0].manifest.version, VERSION);
+    }
+
+    #[test]
+    fn an_identity_mismatch_is_refused() {
+        static WRONG: &[BuiltMod] = &[BuiltMod {
+            version: "0.0.0",
+            ..BUILT[0]
+        }];
+        let error = Runtime::load(&executable(), WRONG).expect_err("mismatched version must fail");
+        assert!(matches!(
+            &error.refused[..],
+            [PackageError::Identity { expected, .. }] if expected.id == ID
+        ));
+    }
+}
