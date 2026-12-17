@@ -3393,6 +3393,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "horizon-server-bundle"
+version = "0.1.0"
+dependencies = [
+ "horizon-client",
+ "horizon-game",
+ "horizon-mod-api",
+ "horizon-mod-host",
+ "horizon-mod-package",
+ "log",
+]
+
+[[package]]
 name = "horizon-server-files"
 version = "0.1.0"
 dependencies = [

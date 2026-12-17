@@ -1,0 +1,14 @@
+id = "horizon_server_bundle"
+name = "Horizon Server Bundle"
+version = "0.1.0"
+description = "Native services for the Horizon dedicated server"
+authors = ["Horizon server contributors"]
+api = "0.2"
+side = "server"
+capabilities = ["registries"]
+
+# Static walking skeleton: both pins identify the source snapshot; no source mixins are used.
+[native]
+game = "26.3"
+horizon = "f342a8342182fb6645b473b9119f81b68828fb00"
+mixins = "f342a8342182fb6645b473b9119f81b68828fb00"

@@ -33,13 +33,24 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev libudev-dev
 
-      - name: Build all release programs
+      - name: Build the server bundle and companion programs
         shell: bash
-        run: cargo build --release --locked -p horizon-official --bin horizon-official -p horizon-client-lib --bin horizon-ctl -p horizon-prepare --bin horizon-prepare -p horizon-server --bin horizon-server
+        run: |
+          cargo build --release --locked -p horizon-server-bundle --bin horizon-server-bundle --no-default-features
+          cargo build --release --locked -p horizon-client-lib --bin horizon-ctl -p horizon-prepare --bin horizon-prepare -p horizon-server --bin horizon-server
 
-      - name: The official game under its player-facing name
+      - name: Verify compiled native package identity
         shell: bash
-        run: cp -f target/release/horizon-official${{ matrix.exe }} target/release/horizon-client${{ matrix.exe }}
+        run: cargo test --release --locked -p horizon-server-bundle --lib --no-default-features
+
+      - name: The server bundle under its engine-facing name
+        shell: bash
+        run: cp -f target/release/horizon-server-bundle${{ matrix.exe }} target/release/horizon-client${{ matrix.exe }}
+
+      - name: Check server-only dynamic dependencies
+        if: runner.os == 'Linux'
+        shell: bash
+        run: python tools/check_imports.py --server target/release/horizon-client
 
       - name: Build the shared wasm std
         shell: bash
@@ -59,6 +70,10 @@ jobs:
       - name: Package (official xtask packager)
         shell: bash
         run: cargo run --locked -p xtask -- package target/release/horizon-client${{ matrix.exe }} ${{ matrix.dir }}
+
+      - name: Install the compiled native package beside the engine
+        shell: bash
+        run: cp -R horizon-native-mods ${{ matrix.dir }}/
 
       - name: Fetch Microsoft DXC
         if: runner.os == 'Windows'

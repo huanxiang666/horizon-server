@@ -68,6 +68,7 @@ members = [
     "crates/horizon-mod-api",
     "crates/horizon-mod-dimension-game",
     "crates/horizon-hot-paths-game",
+    "horizon-native-mods/horizon_server_bundle",
     "crates/horizon-mod-api-macros",
     "crates/horizon-mod-source",
     "crates/horizon-mod-surface",
