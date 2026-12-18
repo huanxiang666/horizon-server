@@ -21,6 +21,7 @@ use mod_api::{
     RegisteredPlayerCommandEvent, RightClickBlockEvent, ServerChatEvent, ServerHost,
     ServerTickEvent, Side, UseItemOnBlockEvent,
 };
+use mod_api::{BroadcastMessageEvent, Host};
 use std::sync::Mutex;
 
 pub const ID: &str = "horizon_server_bundle";
@@ -77,11 +78,16 @@ impl Hooks for ServerBundle {
         auth::server_tick(&self.auth, host, event);
         essentials::server_tick(&self.essentials, host, event);
         claims::server_tick(&self.claims, host, event);
+        protection::server_tick(host, event);
         scoreboard::tick(&self.scoreboard, &self.economy, host, event);
     }
 
     fn player_move(&self, host: &mut dyn ServerHost, event: &mut PlayerMoveEvent) -> Flow {
         auth::player_move(&self.auth, host, event)
+    }
+
+    fn broadcast_message(&self, _host: &dyn Host, event: &mut BroadcastMessageEvent<'_>) -> Flow {
+        auth::broadcast_message(&self.auth, event)
     }
 
     fn server_chat(&self, host: &mut dyn ServerHost, event: &mut ServerChatEvent<'_>) -> Flow {
@@ -168,8 +174,16 @@ impl Hooks for ServerBundle {
         auth::right_click_block(&self.auth, event)
     }
 
-    fn use_item_on_block(&self, host: HostSide<'_>, event: &mut UseItemOnBlockEvent<'_>) -> Flow {
+    fn use_item_on_block(
+        &self,
+        mut host: HostSide<'_>,
+        event: &mut UseItemOnBlockEvent<'_>,
+    ) -> Flow {
         let flow = auth::use_item_on_block(&self.auth, event);
+        if matches!(flow, Flow::Cancel) {
+            return flow;
+        }
+        let flow = protection::use_item_on_block(&mut host, event);
         if matches!(flow, Flow::Cancel) {
             return flow;
         }
