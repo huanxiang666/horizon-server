@@ -28,8 +28,15 @@ fn operator(host: &dyn ServerHost) -> bool {
     })
 }
 
+fn in_overworld(host: &dyn ServerHost) -> bool {
+    host.players()
+        .acting_player()
+        .and_then(|player| player.dimension(host))
+        .is_some_and(|dimension| dimension.to_string() == "minecraft:overworld")
+}
+
 pub fn break_block(host: &mut dyn ServerHost, event: &mut BreakBlockEvent<'_>) -> Flow {
-    if !in_city(event.pos[0], event.pos[1], event.pos[2]) || operator(host) {
+    if !in_overworld(host) || !in_city(event.pos[0], event.pos[1], event.pos[2]) || operator(host) {
         return Flow::Continue;
     }
     event.cancelled = true;
@@ -37,7 +44,7 @@ pub fn break_block(host: &mut dyn ServerHost, event: &mut BreakBlockEvent<'_>) -
 }
 
 pub fn entity_place(host: &mut dyn ServerHost, event: &mut EntityPlaceEvent) -> Flow {
-    if !in_city(event.pos.x, event.pos.y, event.pos.z) || operator(host) {
+    if !in_overworld(host) || !in_city(event.pos.x, event.pos.y, event.pos.z) || operator(host) {
         return Flow::Continue;
     }
     event.cancelled = true;
