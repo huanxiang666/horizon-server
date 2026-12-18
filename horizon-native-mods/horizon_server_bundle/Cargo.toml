@@ -15,6 +15,7 @@ test = false
 [dependencies]
 aes-gcm = "0.10"
 argon2 = "0.5"
+bcrypt = "0.17"
 base64 = "0.22"
 getrandom = "0.3"
 horizon-client = { path = "../../crates/horizon-client", default-features = false }
@@ -25,6 +26,7 @@ horizon-mod-package = { path = "../../crates/horizon-mod-package", default-featu
 log = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 
 [lints]
 workspace = true
