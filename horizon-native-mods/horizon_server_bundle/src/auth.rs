@@ -13,6 +13,7 @@ use mod_api::{
     ServerChatEvent, ServerHost, ServerTickEvent, ServerTickPhase, Tag, Text, UseItemOnBlockEvent,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha512};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -231,13 +232,40 @@ fn hash_password(password: &str) -> Result<String, String> {
         .map_err(|error| format!("密码哈希失败: {error}"))
 }
 
-fn verify_password(password: &str, encoded: &str) -> bool {
-    let Ok(parsed) = PasswordHash::new(encoded) else {
-        return false;
-    };
-    Argon2::default()
-        .verify_password(password.as_bytes(), &parsed)
-        .is_ok()
+fn verify_password(password: &str, encoded: &str, username: &str) -> bool {
+    if encoded.starts_with("$argon2") {
+        let Ok(parsed) = PasswordHash::new(encoded) else {
+            return false;
+        };
+        return Argon2::default()
+            .verify_password(password.as_bytes(), &parsed)
+            .is_ok();
+    }
+    if encoded.starts_with("$2a$") || encoded.starts_with("$2b$") || encoded.starts_with("$2y$") {
+        return bcrypt::verify(password, encoded).unwrap_or(false);
+    }
+    if encoded.len() == 128 && encoded.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        // CatSeedLogin's legacy Crypt.encrypt: a fixed pepper, username and password.
+        return catseed_legacy_hash(username, password) == encoded.to_ascii_lowercase();
+    }
+    false
+}
+
+fn catseed_legacy_hash(username: &str, password: &str) -> String {
+    let material = format!(
+        "ÜÄaeut//&/=I {password}7421€547{username}__+IÄIH§%NK {password}"
+    );
+    let digest = Sha512::digest(material.as_bytes());
+    let mut hex = String::with_capacity(128);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
+
+fn needs_password_upgrade(encoded: &str) -> bool {
+    !encoded.starts_with("$argon2")
 }
 
 fn generate_captcha() -> Result<String, String> {
@@ -1007,7 +1035,7 @@ fn handle_login(
         account.password_hash.clone()
     };
 
-    if !verify_password(args[0], &password_hash) {
+    if !verify_password(args[0], &password_hash, &name) {
         let mut state = lock(auth);
         let Some(session) = state.sessions.get_mut(&uuid) else {
             return;
@@ -1033,6 +1061,12 @@ fn handle_login(
         return;
     };
     entry.last_login_at = now;
+    if needs_password_upgrade(&entry.password_hash) {
+        match hash_password(args[0]) {
+            Ok(upgraded) => entry.password_hash = upgraded,
+            Err(error) => log::warn!("auth: could not upgrade legacy password hash: {error}"),
+        }
+    }
     if let Err(error) = save_accounts(host, &next) {
         log::error!("auth: {error}");
         tell(player, host, "保存登录状态失败，请稍后重试。");
@@ -1439,8 +1473,15 @@ mod tests {
     #[test]
     fn password_hash_round_trips() {
         let hash = hash_password("correct horse battery staple").unwrap();
-        assert!(verify_password("correct horse battery staple", &hash));
-        assert!(!verify_password("wrong password", &hash));
+        assert!(verify_password("correct horse battery staple", &hash, "tester"));
+        assert!(!verify_password("wrong password", &hash, "tester"));
+    }
+
+    #[test]
+    fn catseed_legacy_hash_round_trips() {
+        let hash = catseed_legacy_hash("TestUser", "secret123");
+        assert!(verify_password("secret123", &hash, "TestUser"));
+        assert!(!verify_password("wrong", &hash, "TestUser"));
     }
 
     #[test]
