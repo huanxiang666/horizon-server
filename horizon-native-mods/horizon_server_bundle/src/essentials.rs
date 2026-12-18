@@ -1,8 +1,10 @@
 //! TPA and home commands for authenticated players.
 
-use crate::auth::{AuthState, is_authenticated};
+use crate::auth::{self, AuthState, is_authenticated};
+use crate::economy::{self, EconomyState};
+use crate::scoreboard::{self, ScoreboardState};
 use mod_api::{
-    Command, ConfigFileError, ConfigPath, Flow, PlayerLeavingEvent, PlayerLoggedOutEvent,
+    Command, ConfigFileError, ConfigPath, Flow, GameMode, PlayerLeavingEvent, PlayerLoggedOutEvent,
     PlayerRef, RegisteredPlayerCommandEvent, ServerHost, ServerTickEvent, ServerTickPhase, Text,
 };
 use serde::{Deserialize, Serialize};
@@ -155,6 +157,19 @@ pub fn register_commands(event: &mut mod_api::RegisterCommandsEvent<'_>) {
         Command::new("home [name:word]"),
         Command::new("delhome [name:word]"),
         Command::new("homes"),
+        Command::new("spawn"),
+        Command::op("setspawn", 2),
+        Command::new("heal"),
+        Command::new("feed"),
+        Command::new("fly"),
+        Command::op("gm <mode:word>", 2),
+        Command::new("money"),
+        Command::new("bal"),
+        Command::new("baltop"),
+        Command::new("pay <player:player> <amount:integer>"),
+        Command::op("eco <action:word> <player:word> <amount:integer>", 2),
+        Command::op("servername <name:text>", 2),
+        Command::new("ip [player:player]"),
     ]);
 }
 
@@ -166,13 +181,35 @@ fn split_command(raw: &str) -> (&str, Vec<&str>) {
 fn is_essentials_command(root: &str) -> bool {
     matches!(
         root,
-        "tpa" | "tpahere" | "tpaccept" | "tpdeny" | "sethome" | "home" | "delhome" | "homes"
+        "tpa"
+            | "tpahere"
+            | "tpaccept"
+            | "tpdeny"
+            | "sethome"
+            | "home"
+            | "delhome"
+            | "homes"
+            | "spawn"
+            | "setspawn"
+            | "heal"
+            | "feed"
+            | "fly"
+            | "gm"
+            | "money"
+            | "bal"
+            | "baltop"
+            | "pay"
+            | "eco"
+            | "servername"
+            | "ip"
     )
 }
 
 pub fn registered_player_command(
     auth: &Mutex<AuthState>,
     state: &Mutex<EssentialsState>,
+    economy_state: &Mutex<EconomyState>,
+    scoreboard_state: &Mutex<ScoreboardState>,
     host: &mut dyn ServerHost,
     event: &mut RegisteredPlayerCommandEvent<'_>,
 ) -> Flow {
@@ -180,6 +217,7 @@ pub fn registered_player_command(
     if !is_essentials_command(root) {
         return Flow::Continue;
     }
+    let permission = event.permission;
     event.cancelled = true;
     if !is_authenticated_player(auth, event.player) {
         send(event.player, host, "请先完成登录后再使用该命令。");
@@ -194,6 +232,18 @@ pub fn registered_player_command(
         "home" => handle_home(state, host, event.player, &args),
         "delhome" => handle_delhome(state, host, event.player, &args),
         "homes" => handle_homes(state, host, event.player, &args),
+        "spawn" => handle_spawn(host, event.player),
+        "setspawn" => handle_setspawn(host, event.player, permission),
+        "heal" => handle_heal(host, event.player),
+        "feed" => handle_feed(host, event.player),
+        "fly" => handle_fly(host, event.player),
+        "gm" => handle_gm(host, event.player, &args, permission),
+        "money" | "bal" => handle_money(economy_state, host, event.player, &args),
+        "baltop" => handle_baltop(economy_state, host, event.player, &args),
+        "pay" => handle_pay(economy_state, host, event.player, &args),
+        "eco" => handle_eco(economy_state, host, event.player, &args, permission),
+        "servername" => handle_servername(scoreboard_state, host, event.player, &args, permission),
+        "ip" => handle_ip(auth, host, event.player, &args, permission),
         _ => {}
     }
     Flow::Cancel
@@ -524,6 +574,366 @@ fn handle_homes(
         send(player, host, "你还没有设置家，使用 /sethome [名称]。");
     } else {
         send(player, host, format!("你的家：{}", names.join("、")));
+    }
+}
+
+fn teleport_world_spawn(host: &mut dyn ServerHost, player: PlayerRef) -> bool {
+    let Some(level) = player.level(host) else {
+        return false;
+    };
+    let Some(data) = level.respawn_data(host) else {
+        return false;
+    };
+    let pos = [
+        f64::from(data.pos[0]) + 0.5,
+        f64::from(data.pos[1]),
+        f64::from(data.pos[2]) + 0.5,
+    ];
+    player.entity().teleport_to_level(
+        host,
+        "minecraft:overworld",
+        pos,
+        Some([data.yaw, data.pitch]),
+    )
+}
+
+fn handle_spawn(host: &mut dyn ServerHost, player: PlayerRef) {
+    if teleport_world_spawn(host, player) {
+        send(player, host, "已传送到世界出生点。");
+    } else {
+        send(player, host, "传送失败：无法读取世界出生点。");
+    }
+}
+
+fn handle_setspawn(host: &mut dyn ServerHost, player: PlayerRef, permission: u8) {
+    if permission < 2 {
+        send(player, host, "你没有权限设置世界出生点。");
+        return;
+    }
+    let Some(level) = player.level(host) else {
+        send(player, host, "无法读取当前世界。");
+        return;
+    };
+    let Some(pos) = player.entity().position(host) else {
+        send(player, host, "无法读取当前位置。");
+        return;
+    };
+    let rotation = player.entity().rotation(host).unwrap_or([0.0, 0.0]);
+    let block = [
+        pos[0].floor() as i32,
+        pos[1].floor() as i32,
+        pos[2].floor() as i32,
+    ];
+    if level.set_respawn_data(host, block, rotation[0], rotation[1]) {
+        send(
+            player,
+            host,
+            format!(
+                "已将世界出生点设置到 {}, {}, {}",
+                block[0], block[1], block[2]
+            ),
+        );
+    } else {
+        send(player, host, "设置失败：出生点必须在主世界可生成范围内。");
+    }
+}
+
+fn handle_heal(host: &mut dyn ServerHost, player: PlayerRef) {
+    let Some(living) = host.living(player.entity()) else {
+        send(player, host, "无法读取生命值。");
+        return;
+    };
+    let Some(max) = living.max_health(host) else {
+        send(player, host, "无法读取生命值。");
+        return;
+    };
+    if living.set_health(host, max) {
+        send(player, host, "已恢复生命值。");
+    } else {
+        send(player, host, "恢复生命值失败。");
+    }
+}
+
+fn handle_feed(host: &mut dyn ServerHost, player: PlayerRef) {
+    if player.feed(host, 20, 1.0) {
+        send(player, host, "已补满饥饿值。");
+    } else {
+        send(player, host, "补充饥饿值失败。");
+    }
+}
+
+fn handle_fly(host: &mut dyn ServerHost, player: PlayerRef) {
+    let Some(mut abilities) = player.abilities(host) else {
+        send(player, host, "无法读取飞行权限。");
+        return;
+    };
+    let enable = !abilities.may_fly;
+    abilities.may_fly = enable;
+    abilities.flying = enable;
+    if player.set_abilities(host, abilities) {
+        send(
+            player,
+            host,
+            if enable {
+                "飞行已开启。"
+            } else {
+                "飞行已关闭。"
+            },
+        );
+    } else {
+        send(player, host, "修改飞行状态失败。");
+    }
+}
+
+fn handle_gm(host: &mut dyn ServerHost, player: PlayerRef, args: &[&str], permission: u8) {
+    if permission < 2 {
+        send(player, host, "你没有权限修改游戏模式。");
+        return;
+    }
+    if args.len() != 1 {
+        send(
+            player,
+            host,
+            "用法：/gm <survival|creative|adventure|spectator>",
+        );
+        return;
+    }
+    let mode = match args[0].to_ascii_lowercase().as_str() {
+        "survival" | "s" | "0" => GameMode::Survival,
+        "creative" | "c" | "1" => GameMode::Creative,
+        "adventure" | "a" | "2" => GameMode::Adventure,
+        "spectator" | "sp" | "3" => GameMode::Spectator,
+        _ => {
+            send(player, host, "未知游戏模式。");
+            return;
+        }
+    };
+    if player.set_game_mode(host, mode) {
+        send(player, host, format!("游戏模式已设置为 {}.", args[0]));
+    } else {
+        send(player, host, "修改游戏模式失败。");
+    }
+}
+
+fn parse_amount(raw: &str) -> Result<i64, String> {
+    let value = raw
+        .parse::<i64>()
+        .map_err(|_| "金额必须是整数".to_string())?;
+    if value < 0 {
+        return Err("金额不能为负数".to_string());
+    }
+    Ok(value)
+}
+
+fn handle_money(
+    economy_state: &Mutex<EconomyState>,
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+    args: &[&str],
+) {
+    if !args.is_empty() {
+        send(player, host, "用法：/money");
+        return;
+    }
+    let Some(name) = player.name(host) else {
+        send(player, host, "无法读取玩家名。");
+        return;
+    };
+    match economy::ensure_player(economy_state, host, &name) {
+        Ok(_) => match economy::balance_of(economy_state, host, &name) {
+            Ok(balance) => send(player, host, format!("你的金币：{balance}")),
+            Err(error) => send(player, host, format!("读取金币失败：{error}")),
+        },
+        Err(error) => send(player, host, format!("读取金币失败：{error}")),
+    }
+}
+
+fn handle_pay(
+    economy_state: &Mutex<EconomyState>,
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+    args: &[&str],
+) {
+    if args.len() != 2 {
+        send(player, host, "用法：/pay <玩家> <金额>");
+        return;
+    }
+    let Some(target) = host.players().player_by_name(args[0]) else {
+        send(player, host, "目标玩家不在线。");
+        return;
+    };
+    let Some(from_name) = player.name(host) else {
+        send(player, host, "无法读取玩家名。");
+        return;
+    };
+    let Some(to_name) = target.name(host) else {
+        send(player, host, "无法读取目标玩家名。");
+        return;
+    };
+    let amount = match parse_amount(args[1]) {
+        Ok(amount) if amount > 0 => amount,
+        Ok(_) => {
+            send(player, host, "金额必须大于 0。");
+            return;
+        }
+        Err(error) => {
+            send(player, host, &error);
+            return;
+        }
+    };
+    match economy::transfer(economy_state, host, &from_name, &to_name, amount) {
+        Ok((from_balance, to_balance)) => {
+            send(
+                player,
+                host,
+                format!("已向 {to_name} 转账 {amount}，你的余额：{from_balance}"),
+            );
+            send(
+                target,
+                host,
+                format!("{from_name} 向你转账 {amount}，你的余额：{to_balance}"),
+            );
+        }
+        Err(error) => send(player, host, format!("转账失败：{error}")),
+    }
+}
+
+fn handle_baltop(
+    economy_state: &Mutex<EconomyState>,
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+    args: &[&str],
+) {
+    if !args.is_empty() {
+        send(player, host, "用法：/baltop");
+        return;
+    }
+    match economy::top(economy_state, host, 5) {
+        Ok(rows) if rows.is_empty() => send(player, host, "还没有金币记录。"),
+        Ok(rows) => {
+            let mut text = String::from("金币排行榜：");
+            for (index, (name, amount)) in rows.iter().enumerate() {
+                text.push_str(&format!(" {}. {}={amount}", index + 1, name));
+            }
+            send(player, host, text);
+        }
+        Err(error) => send(player, host, format!("读取排行榜失败：{error}")),
+    }
+}
+
+fn handle_eco(
+    economy_state: &Mutex<EconomyState>,
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+    args: &[&str],
+    permission: u8,
+) {
+    if permission < 2 {
+        send(player, host, "你没有权限管理金币。");
+        return;
+    }
+    let Some(action) = args.first().copied() else {
+        send(
+            player,
+            host,
+            "用法：/eco set|add|take <玩家> <金额>，或 /eco start <金额>",
+        );
+        return;
+    };
+    if action.eq_ignore_ascii_case("start") {
+        if args.len() != 2 {
+            send(player, host, "用法：/eco start <金额>");
+            return;
+        }
+        let amount = match parse_amount(args[1]) {
+            Ok(amount) => amount,
+            Err(error) => {
+                send(player, host, &error);
+                return;
+            }
+        };
+        match economy::set_start_balance(economy_state, host, amount) {
+            Ok(amount) => send(player, host, format!("已设置新玩家初始金币为 {amount}。")),
+            Err(error) => send(player, host, format!("设置失败：{error}")),
+        }
+        return;
+    }
+    if args.len() != 3 {
+        send(player, host, "用法：/eco set|add|take <玩家> <金额>");
+        return;
+    }
+    let target = args[1];
+    let Ok(amount) = parse_amount(args[2]) else {
+        send(player, host, "金额必须是非负整数。");
+        return;
+    };
+    let result = if action.eq_ignore_ascii_case("set") {
+        economy::set_balance(economy_state, host, target, amount)
+    } else if action.eq_ignore_ascii_case("add") {
+        economy::add_balance(economy_state, host, target, amount)
+    } else if action.eq_ignore_ascii_case("take") {
+        economy::take_balance(economy_state, host, target, amount)
+    } else {
+        send(player, host, "操作只能是 set、add、take 或 start。");
+        return;
+    };
+    match result {
+        Ok(balance) => send(player, host, format!("{target} 的金币已调整为 {balance}。")),
+        Err(error) => send(player, host, format!("修改金币失败：{error}")),
+    }
+}
+
+fn handle_servername(
+    scoreboard_state: &Mutex<ScoreboardState>,
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+    args: &[&str],
+    permission: u8,
+) {
+    if permission < 2 {
+        send(player, host, "你没有权限修改服务器名称。");
+        return;
+    }
+    if args.is_empty() {
+        send(player, host, "用法：/servername <名称>");
+        return;
+    }
+    let name = args.join(" ");
+    match scoreboard::set_server_name(scoreboard_state, host, &name) {
+        Ok(()) => send(player, host, format!("服务器名称已设置为：{name}")),
+        Err(error) => send(player, host, format!("设置服务器名称失败：{error}")),
+    }
+}
+
+fn handle_ip(
+    auth_state: &Mutex<AuthState>,
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+    args: &[&str],
+    permission: u8,
+) {
+    let target = if let Some(name) = args.first() {
+        if permission < 2 {
+            send(player, host, "你没有权限查看其他玩家的真实 IP。");
+            return;
+        }
+        match host.players().player_by_name(name) {
+            Some(target) => target,
+            None => {
+                send(player, host, "目标玩家不在线。");
+                return;
+            }
+        }
+    } else {
+        player
+    };
+    let Some(name) = target.name(host) else {
+        send(player, host, "无法读取玩家名。");
+        return;
+    };
+    match auth::real_ip_of(auth_state, target.uuid()) {
+        Some(ip) => send(player, host, format!("{name} 的真实 IP：{ip}")),
+        None => send(player, host, "没有找到该玩家的会话。"),
     }
 }
 

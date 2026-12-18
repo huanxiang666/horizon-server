@@ -18,6 +18,7 @@ const TRUST_TTL: Duration = Duration::from_secs(5);
 pub struct TrustedBedrock {
     pub username: String,
     pub address: String,
+    pub ip: String,
     expires: Instant,
 }
 
@@ -104,6 +105,11 @@ fn parse_floodgate_payload(segment: &str, key: &[u8]) -> Result<TrustedBedrock, 
     Ok(TrustedBedrock {
         username: fields[1].to_string(),
         address: String::new(),
+        ip: if fields[7].is_empty() {
+            "unknown".to_string()
+        } else {
+            fields[7].to_string()
+        },
         expires: Instant::now() + TRUST_TTL,
     })
 }

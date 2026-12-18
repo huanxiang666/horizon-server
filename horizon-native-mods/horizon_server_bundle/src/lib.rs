@@ -2,8 +2,11 @@
 #![forbid(unsafe_code)]
 
 mod auth;
+mod economy;
 mod essentials;
 mod floodgate;
+mod real_ip;
+mod scoreboard;
 
 use mod_api::__private::native::BuiltMod;
 use mod_api::{
@@ -27,7 +30,9 @@ pub const BUILT: &[BuiltMod] = &[BuiltMod {
 pub struct ServerBundle {
     auth: Mutex<auth::AuthState>,
     essentials: Mutex<essentials::EssentialsState>,
+    economy: Mutex<economy::EconomyState>,
     floodgate: Mutex<floodgate::FloodgateState>,
+    scoreboard: Mutex<scoreboard::ScoreboardState>,
 }
 
 #[mod_api::__subscriptions]
@@ -37,8 +42,9 @@ impl Hooks for ServerBundle {
             .player(event.player)
             .and_then(|player| player.address(host))
             .unwrap_or_default();
-        let trusted = floodgate::consume(&self.floodgate, event.name, &address).is_some();
-        auth::player_logged_in(&self.auth, host, event, trusted);
+        let trusted = floodgate::consume(&self.floodgate, event.name, &address);
+        let trusted_ip = trusted.map(|identity| identity.ip);
+        auth::player_logged_in(&self.auth, host, event, trusted_ip);
     }
 
     fn player_handshake(
@@ -62,6 +68,7 @@ impl Hooks for ServerBundle {
     fn server_tick(&self, host: &mut dyn ServerHost, event: &mut ServerTickEvent<'_>) {
         auth::server_tick(&self.auth, host, event);
         essentials::server_tick(&self.essentials, host, event);
+        scoreboard::tick(&self.scoreboard, &self.economy, host, event);
     }
 
     fn player_move(&self, host: &mut dyn ServerHost, event: &mut PlayerMoveEvent) -> Flow {
@@ -94,7 +101,14 @@ impl Hooks for ServerBundle {
         if matches!(flow, Flow::Cancel) {
             return flow;
         }
-        essentials::registered_player_command(&self.auth, &self.essentials, host, event)
+        essentials::registered_player_command(
+            &self.auth,
+            &self.essentials,
+            &self.economy,
+            &self.scoreboard,
+            host,
+            event,
+        )
     }
 
     fn break_block(&self, host: &mut dyn ServerHost, event: &mut BreakBlockEvent<'_>) -> Flow {

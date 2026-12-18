@@ -1,4 +1,4 @@
-//! Java offline authentication MVP: password login/register and map captchas.
+//! Java offline authentication backed by a captcha map before password entry.
 
 use argon2::{
     Argon2,
@@ -7,10 +7,10 @@ use argon2::{
 use mod_api::{
     AttackEntityEvent, BreakBlockEvent, Command, Component, ConfigFileError, ConfigPath,
     EntityInteractEvent, Flow, HostSide, Identifier, InteractionResult, ItemStack,
-    LeftClickBlockEvent, PlayerCommandEvent, PlayerLeavingEvent, PlayerLoggedInEvent,
-    PlayerLoggedOutEvent, PlayerMoveEvent, PlayerRef, PlayerSwitchHotbarSlotPreEvent,
-    RegisteredPlayerCommandEvent, RightClickBlockEvent, ServerChatEvent, ServerHost,
-    ServerTickEvent, ServerTickPhase, Tag, Text, UseItemOnBlockEvent,
+    LeftClickBlockEvent, PlayerAbilities, PlayerCommandEvent, PlayerLeavingEvent,
+    PlayerLoggedInEvent, PlayerLoggedOutEvent, PlayerMoveEvent, PlayerRef,
+    PlayerSwitchHotbarSlotPreEvent, RegisteredPlayerCommandEvent, RightClickBlockEvent,
+    ServerChatEvent, ServerHost, ServerTickEvent, ServerTickPhase, Tag, Text, UseItemOnBlockEvent,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -19,7 +19,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const ACCOUNTS_FILE: &str = "accounts.json";
 const SESSION_TIMEOUT: Duration = Duration::from_secs(60);
-const CAPTCHA_VALID_FOR: u64 = 24 * 60 * 60;
 const CAPTCHA_FAIL_LIMIT: u8 = 5;
 const PASSWORD_FAIL_LIMIT: u8 = 5;
 const PASSWORD_MIN_LEN: usize = 8;
@@ -27,11 +26,12 @@ const PASSWORD_MAX_LEN: usize = 64;
 const MAP_SLOT: u32 = 8;
 const MAP_ID_BASE: i32 = 1_000_000_000;
 const CAPTCHA_CHARSET: &[u8; 32] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+const CAPTCHA_LEN: usize = 2;
 const MAP_SIZE: usize = 128;
 const MAP_LEN: usize = MAP_SIZE * MAP_SIZE;
 const MAP_BACKGROUND: u8 = 29 * 4 + 1;
 const MAP_FOREGROUND: u8 = 8 * 4 + 2;
-const MAP_BORDER: u8 = 8 * 4 + 0;
+const MAP_BORDER: u8 = 8 * 4;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Account {
@@ -48,6 +48,8 @@ struct AccountsFile {
     version: u32,
     #[serde(default)]
     accounts: BTreeMap<String, Account>,
+    #[serde(default)]
+    captcha_ips: BTreeMap<String, u64>,
 }
 
 impl Default for AccountsFile {
@@ -55,6 +57,7 @@ impl Default for AccountsFile {
         Self {
             version: 1,
             accounts: BTreeMap::new(),
+            captcha_ips: BTreeMap::new(),
         }
     }
 }
@@ -64,11 +67,16 @@ fn default_version() -> u32 {
 }
 
 #[derive(Clone, Debug)]
+enum CaptchaNext {
+    Register,
+    Login,
+}
+
+#[derive(Clone, Debug)]
 enum Phase {
+    CaptchaPending { next: CaptchaNext },
     RegisterPending,
-    RegisterCaptchaPending { pending_hash: String },
     LoginPending,
-    DailyCaptchaPending,
     Authenticated,
 }
 
@@ -81,8 +89,10 @@ struct Session {
     saved_inventory: Option<Vec<(u32, ItemStack)>>,
     saved_slot: Option<Option<ItemStack>>,
     saved_selected: Option<usize>,
+    saved_abilities: Option<PlayerAbilities>,
     captcha_failures: u8,
     password_failures: u8,
+    real_ip: String,
 }
 
 #[derive(Debug)]
@@ -146,6 +156,10 @@ fn unix_now() -> u64 {
         .map_or(0, |duration| duration.as_secs())
 }
 
+fn lock(state: &Mutex<AuthState>) -> std::sync::MutexGuard<'_, AuthState> {
+    state.lock().unwrap_or_else(|poison| poison.into_inner())
+}
+
 fn send(player: PlayerRef, host: &mut dyn ServerHost, line: impl Into<String>) {
     match player.tell(host, Text::literal(line)) {
         Ok(true) => {}
@@ -169,6 +183,8 @@ fn load_accounts(host: &mut dyn ServerHost) -> Result<AccountsFile, String> {
             if file.version != 1 {
                 return Err(format!("不支持的账号数据版本: {}", file.version));
             }
+            let today = unix_now() / 86_400;
+            file.captcha_ips.retain(|_, day| *day + 2 >= today);
             Ok(file)
         }
         Err(ConfigFileError::NotFound) => Ok(AccountsFile::default()),
@@ -225,7 +241,7 @@ fn verify_password(password: &str, encoded: &str) -> bool {
 }
 
 fn generate_captcha() -> Result<String, String> {
-    let mut bytes = [0u8; 5];
+    let mut bytes = [0u8; CAPTCHA_LEN];
     getrandom::fill(&mut bytes).map_err(|error| format!("生成验证码失败: {error}"))?;
     Ok(bytes
         .into_iter()
@@ -335,35 +351,49 @@ fn glyph(c: char) -> [u8; 7] {
     }
 }
 
-fn draw_captcha(code: &str, noise: &[u8; 16]) -> Vec<u8> {
+fn draw_captcha(code: &str, noise: &[u8; 32]) -> Vec<u8> {
     let mut pixels = vec![MAP_BACKGROUND; MAP_LEN];
     for y in 0..MAP_SIZE {
         for x in 0..MAP_SIZE {
             if x < 2 || y < 2 || x >= MAP_SIZE - 2 || y >= MAP_SIZE - 2 {
                 pixels[y * MAP_SIZE + x] = MAP_BORDER;
-            } else if noise[(x / 8 + y / 8) % noise.len()] & 0x07 == 0 {
-                pixels[y * MAP_SIZE + x] = 29 * 4 + 0;
+            } else if noise[(x / 8 + y / 8) % noise.len()] & 0x0f == 0 {
+                pixels[y * MAP_SIZE + x] = MAP_BORDER;
             }
         }
     }
-    let scale = 3usize;
+    // Diagonal interference lines and scattered speckles.
+    for x in 2..MAP_SIZE - 2 {
+        let y1 = (x / 2 + usize::from(noise[x % noise.len()] & 0x0f)) % MAP_SIZE;
+        let y2 = (MAP_SIZE - 1)
+            .saturating_sub((x / 2 + usize::from(noise[(x / 3) % noise.len()] & 0x07)) % MAP_SIZE);
+        if y1 >= 2 && y1 < MAP_SIZE - 2 {
+            pixels[y1 * MAP_SIZE + x] = MAP_BORDER;
+        }
+        if y2 >= 2 && y2 < MAP_SIZE - 2 {
+            pixels[y2 * MAP_SIZE + x] = MAP_BORDER;
+        }
+    }
+    let scale = 9usize;
     let glyph_width = 5 * scale;
-    let gap = 3usize;
-    let total_width =
-        glyph_width * code.chars().count() + gap * code.chars().count().saturating_sub(1);
-    let start_x = (MAP_SIZE.saturating_sub(total_width)) / 2;
-    let start_y = (MAP_SIZE.saturating_sub(7 * scale)) / 2;
+    let gap = 8usize;
+    let count = code.chars().count().max(1);
+    let total_width = glyph_width * count + gap * count.saturating_sub(1);
+    let start_x = MAP_SIZE.saturating_sub(total_width) / 2;
+    let start_y = MAP_SIZE.saturating_sub(7 * scale) / 2;
     for (index, ch) in code.chars().enumerate() {
         let rows = glyph(ch);
+        let jitter = usize::from(noise[(index + 7) % noise.len()] & 0x03);
         let origin_x = start_x + index * (glyph_width + gap);
+        let origin_y = start_y + jitter;
         for (row_index, row) in rows.iter().enumerate() {
             for col in 0..5 {
                 if row & (1 << (4 - col)) != 0 {
                     for dy in 0..scale {
                         for dx in 0..scale {
                             let x = origin_x + col * scale + dx;
-                            let y = start_y + row_index * scale + dy;
-                            if x < MAP_SIZE && y < MAP_SIZE {
+                            let y = origin_y + row_index * scale + dy;
+                            if x < MAP_SIZE - 2 && y < MAP_SIZE - 2 && x >= 2 && y >= 2 {
                                 pixels[y * MAP_SIZE + x] = MAP_FOREGROUND;
                             }
                         }
@@ -395,7 +425,7 @@ fn issue_captcha(
     uuid: u128,
 ) -> Result<(), String> {
     let code = generate_captcha()?;
-    let mut noise = [0u8; 16];
+    let mut noise = [0u8; 32];
     getrandom::fill(&mut noise).map_err(|error| format!("生成噪声失败: {error}"))?;
     let colors = draw_captcha(&code, &noise);
     let map_id = state.allocate_map_id();
@@ -475,8 +505,85 @@ fn restore_inventory(
     }
 }
 
+fn restore_abilities(host: &mut dyn ServerHost, player: PlayerRef, saved: Option<PlayerAbilities>) {
+    if let Some(abilities) = saved {
+        if !player.set_abilities(host, abilities) {
+            log::warn!("auth: could not restore abilities for {}", player.uuid());
+        }
+        let _ = player
+            .entity()
+            .set_invulnerable(host, abilities.invulnerable);
+    }
+}
+
+fn grant_flight(host: &mut dyn ServerHost, player: PlayerRef, saved: Option<PlayerAbilities>) {
+    let Some(mut abilities) = saved.or_else(|| player.abilities(host)) else {
+        return;
+    };
+    abilities.may_fly = true;
+    abilities.flying = true;
+    if !player.set_abilities(host, abilities) {
+        log::warn!("auth: could not grant flight to {}", player.uuid());
+    }
+    let _ = player
+        .entity()
+        .set_invulnerable(host, abilities.invulnerable);
+}
+
+fn lock_unauthenticated(host: &mut dyn ServerHost, player: PlayerRef) {
+    let _ = player.entity().set_invulnerable(host, true);
+    if let Some(mut abilities) = player.abilities(host) {
+        abilities.invulnerable = true;
+        abilities.may_fly = false;
+        abilities.flying = false;
+        if !player.set_abilities(host, abilities) {
+            log::warn!("auth: could not lock abilities for {}", player.uuid());
+        }
+    }
+}
+
+fn spawn_position(host: &mut dyn ServerHost, player: PlayerRef) -> Option<([f64; 3], [f32; 2])> {
+    let level = player.level(host)?;
+    let data = level.respawn_data(host)?;
+    Some((
+        [
+            f64::from(data.pos[0]) + 0.5,
+            f64::from(data.pos[1]),
+            f64::from(data.pos[2]) + 0.5,
+        ],
+        [data.yaw, data.pitch],
+    ))
+}
+
+fn teleport_to_spawn(host: &mut dyn ServerHost, player: PlayerRef) -> bool {
+    let Some((pos, rotation)) = spawn_position(host, player) else {
+        return false;
+    };
+    player
+        .entity()
+        .teleport_to_level(host, "minecraft:overworld", pos, Some(rotation))
+}
+
+fn take_restore_parts(
+    session: &mut Session,
+) -> (
+    Option<Vec<(u32, ItemStack)>>,
+    Option<Option<ItemStack>>,
+    Option<usize>,
+    Option<PlayerAbilities>,
+) {
+    session.map_id = None;
+    session.code = None;
+    (
+        session.saved_inventory.take(),
+        session.saved_slot.take(),
+        session.saved_selected.take(),
+        session.saved_abilities.take(),
+    )
+}
+
 pub(crate) fn is_authenticated(state: &Mutex<AuthState>, uuid: u128) -> bool {
-    let state = state.lock().unwrap_or_else(|poison| poison.into_inner());
+    let state = lock(state);
     state
         .sessions
         .get(&uuid)
@@ -487,16 +594,22 @@ pub fn player_logged_in(
     auth: &Mutex<AuthState>,
     host: &mut dyn ServerHost,
     event: &mut PlayerLoggedInEvent<'_>,
-    trusted_bedrock: bool,
+    trusted_ip: Option<String>,
 ) {
     let Some(player) = host.player(event.player) else {
         log::warn!("auth: player {} is unavailable during login", event.name);
         return;
     };
+    let address = player.address(host).unwrap_or_default();
+    let real_ip = trusted_ip
+        .clone()
+        .unwrap_or_else(|| crate::real_ip::viaproxy_ip(event.name, &address));
+    let trusted_bedrock = trusted_ip.is_some();
+    let key = normalize_name(event.name);
+
     if trusted_bedrock {
-        let mut state = auth.lock().unwrap_or_else(|poison| poison.into_inner());
+        let mut state = lock(auth);
         ensure_accounts(host, &mut state);
-        let key = normalize_name(event.name);
         let collides_with_local_account = state.load_error.is_some()
             || state
                 .accounts
@@ -512,7 +625,8 @@ pub fn player_logged_in(
                     old.saved_slot,
                     old.saved_selected,
                 );
-                state = auth.lock().unwrap_or_else(|poison| poison.into_inner());
+                restore_abilities(host, player, old.saved_abilities);
+                state = lock(auth);
             }
             state.sessions.insert(
                 event.player,
@@ -524,16 +638,20 @@ pub fn player_logged_in(
                     saved_inventory: None,
                     saved_slot: None,
                     saved_selected: None,
+                    saved_abilities: None,
                     captcha_failures: 0,
                     password_failures: 0,
+                    real_ip,
                 },
             );
             drop(state);
+            grant_flight(host, player, None);
             send(player, host, "Floodgate 身份验证通过，欢迎进入服务器。");
             return;
         }
     }
-    let mut state = auth.lock().unwrap_or_else(|poison| poison.into_inner());
+
+    let mut state = lock(auth);
     ensure_accounts(host, &mut state);
     if let Some(old) = state.sessions.remove(&event.player) {
         drop(state);
@@ -544,7 +662,8 @@ pub fn player_logged_in(
             old.saved_slot,
             old.saved_selected,
         );
-        state = auth.lock().unwrap_or_else(|poison| poison.into_inner());
+        restore_abilities(host, player, old.saved_abilities);
+        state = lock(auth);
     }
     let saved_inventory = match player.take_inventory(host) {
         Ok(items) => Some(items),
@@ -557,32 +676,52 @@ pub fn player_logged_in(
         }
     };
     let saved_selected = player.selected_slot(host);
-    let key = normalize_name(event.name);
-    let phase = if state.load_error.is_some() {
-        Phase::RegisterPending
-    } else if state
+    let saved_abilities = player.abilities(host);
+    let today = unix_now() / 86_400;
+    let account_exists = state
         .accounts
         .as_ref()
-        .is_some_and(|accounts| accounts.accounts.contains_key(&key))
-    {
-        Phase::LoginPending
+        .is_some_and(|accounts| accounts.accounts.contains_key(&key));
+    let captcha_done_today = state
+        .accounts
+        .as_ref()
+        .is_some_and(|accounts| accounts.captcha_ips.get(&real_ip) == Some(&today));
+    let phase = if captcha_done_today {
+        if account_exists {
+            Phase::LoginPending
+        } else {
+            Phase::RegisterPending
+        }
     } else {
-        Phase::RegisterPending
+        Phase::CaptchaPending {
+            next: if account_exists {
+                CaptchaNext::Login
+            } else {
+                CaptchaNext::Register
+            },
+        }
     };
-    let session = Session {
-        phase: phase.clone(),
-        deadline: Instant::now() + SESSION_TIMEOUT,
-        map_id: None,
-        code: None,
-        saved_inventory,
-        saved_slot: None,
-        saved_selected,
-        captcha_failures: 0,
-        password_failures: 0,
-    };
-    state.sessions.insert(event.player, session);
+    state.sessions.insert(
+        event.player,
+        Session {
+            phase: phase.clone(),
+            deadline: Instant::now() + SESSION_TIMEOUT,
+            map_id: None,
+            code: None,
+            saved_inventory,
+            saved_slot: None,
+            saved_selected,
+            saved_abilities,
+            captcha_failures: 0,
+            password_failures: 0,
+            real_ip,
+        },
+    );
     let load_error = state.load_error.clone();
     drop(state);
+
+    lock_unauthenticated(host, player);
+    let _ = teleport_to_spawn(host, player);
 
     if let Some(error) = load_error {
         send(
@@ -593,16 +732,33 @@ pub fn player_logged_in(
         return;
     }
     match phase {
+        Phase::CaptchaPending { next } => {
+            let mut state = lock(auth);
+            if let Err(error) = issue_captcha(host, player, &mut state, event.player) {
+                log::error!("auth: {error}");
+                tell(player, host, "发送验证码地图失败，请稍后重试。");
+            } else {
+                drop(state);
+                let after = match next {
+                    CaptchaNext::Register => "然后输入 /reg <密码> 或 /r <密码> 注册",
+                    CaptchaNext::Login => "然后输入 /login <密码> 或 /l <密码> 登录",
+                };
+                send(
+                    player,
+                    host,
+                    format!(
+                        "请查看地图上的 2 位验证码，直接在聊天栏输入字符（无需点开地图；也可 /captcha <字符>），{after}。"
+                    ),
+                );
+            }
+        }
+        Phase::RegisterPending => {
+            send(player, host, "请输入 /reg <密码> 或 /r <密码> 完成注册。");
+        }
         Phase::LoginPending => {
-            send(player, host, "请在 60 秒内输入：/login <密码>");
+            send(player, host, "请输入 /login <密码> 或 /l <密码> 登录。");
         }
-        _ => {
-            send(
-                player,
-                host,
-                "请先注册：/register <密码> <确认密码>（密码 8～64 个字符）",
-            );
-        }
+        Phase::Authenticated => {}
     }
 }
 
@@ -611,7 +767,7 @@ pub fn player_logged_out(
     _host: &mut dyn ServerHost,
     event: &mut PlayerLoggedOutEvent<'_>,
 ) {
-    let mut state = auth.lock().unwrap_or_else(|poison| poison.into_inner());
+    let mut state = lock(auth);
     state.sessions.remove(&event.player);
 }
 
@@ -620,21 +776,16 @@ pub fn player_leaving(
     host: &mut dyn ServerHost,
     event: &mut PlayerLeavingEvent<'_>,
 ) {
-    let (saved_inventory, saved_slot, saved_selected) = {
-        let mut state = auth.lock().unwrap_or_else(|poison| poison.into_inner());
+    let (saved_inventory, saved_slot, saved_selected, saved_abilities) = {
+        let mut state = lock(auth);
         let Some(session) = state.sessions.get_mut(&event.player) else {
             return;
         };
-        session.map_id = None;
-        session.code = None;
-        (
-            session.saved_inventory.take(),
-            session.saved_slot.take(),
-            session.saved_selected.take(),
-        )
+        take_restore_parts(session)
     };
     if let Some(player) = host.player(event.player) {
         restore_inventory(host, player, saved_inventory, saved_slot, saved_selected);
+        restore_abilities(host, player, saved_abilities);
     }
 }
 
@@ -647,7 +798,7 @@ pub fn server_tick(
         return;
     }
     let expired: Vec<u128> = {
-        let state = auth.lock().unwrap_or_else(|poison| poison.into_inner());
+        let state = lock(auth);
         state
             .sessions
             .iter()
@@ -658,16 +809,17 @@ pub fn server_tick(
             .collect()
     };
     for uuid in expired {
-        let mut state = auth.lock().unwrap_or_else(|poison| poison.into_inner());
-        let Some(session) = state.sessions.remove(&uuid) else {
-            continue;
+        let (saved_inventory, saved_slot, saved_selected, saved_abilities) = {
+            let mut state = lock(auth);
+            let Some(session) = state.sessions.remove(&uuid) else {
+                continue;
+            };
+            let mut session = session;
+            take_restore_parts(&mut session)
         };
-        let saved_inventory = session.saved_inventory;
-        let saved_slot = session.saved_slot;
-        let saved_selected = session.saved_selected;
-        drop(state);
         if let Some(player) = host.player(uuid) {
             restore_inventory(host, player, saved_inventory, saved_slot, saved_selected);
+            restore_abilities(host, player, saved_abilities);
             match player.disconnect(
                 host,
                 Text::literal("登录超时（60 秒），请重新连接并完成登录。"),
@@ -675,6 +827,31 @@ pub fn server_tick(
                 Ok(true) => {}
                 Ok(false) => log::warn!("auth: timeout disconnect returned false for {uuid}"),
                 Err(error) => log::warn!("auth: timeout disconnect failed for {uuid}: {error}"),
+            }
+        }
+    }
+    let pending: Vec<u128> = {
+        let state = lock(auth);
+        state
+            .sessions
+            .iter()
+            .filter(|(_, session)| !matches!(session.phase, Phase::Authenticated))
+            .map(|(uuid, _)| *uuid)
+            .collect()
+    };
+    for uuid in pending {
+        let Some(player) = host.player(uuid) else {
+            continue;
+        };
+        lock_unauthenticated(host, player);
+        if let Some((spawn, _)) = spawn_position(host, player) {
+            if let Some(pos) = player.entity().position(host) {
+                let dx = pos[0] - spawn[0];
+                let dy = pos[1] - spawn[1];
+                let dz = pos[2] - spawn[2];
+                if dx * dx + dy * dy + dz * dz > 0.25 {
+                    let _ = teleport_to_spawn(host, player);
+                }
             }
         }
     }
@@ -693,18 +870,34 @@ pub fn player_move(
     }
 }
 
+fn is_captcha_phase(auth: &Mutex<AuthState>, uuid: u128) -> bool {
+    let state = lock(auth);
+    state
+        .sessions
+        .get(&uuid)
+        .is_some_and(|session| matches!(session.phase, Phase::CaptchaPending { .. }))
+}
+
 pub fn server_chat(
     auth: &Mutex<AuthState>,
-    _host: &mut dyn ServerHost,
+    host: &mut dyn ServerHost,
     event: &mut ServerChatEvent<'_>,
 ) -> Flow {
     if is_authenticated(auth, event.player) {
-        Flow::Continue
-    } else {
-        event.cancelled = true;
-        event.replies.push(Text::literal("请先完成登录后再聊天。"));
-        Flow::Cancel
+        return Flow::Continue;
     }
+    event.cancelled = true;
+    if is_captcha_phase(auth, event.player) {
+        if let Some(player) = host.player(event.player) {
+            handle_captcha_input(auth, host, player, event.raw_text);
+        }
+    } else {
+        let message =
+            "请先输入图片验证码并完成登录；注册使用 /reg <密码>，登录使用 /login <密码>。";
+        *event.message = Text::literal(message);
+        event.replies.push(Text::literal(message));
+    }
+    Flow::Cancel
 }
 
 fn command_root(command: &str) -> &str {
@@ -716,7 +909,7 @@ fn command_root(command: &str) -> &str {
 }
 
 fn is_auth_command(root: &str) -> bool {
-    matches!(root, "login" | "register" | "captcha")
+    matches!(root, "login" | "l" | "register" | "reg" | "r" | "captcha")
 }
 
 pub fn player_command(
@@ -730,7 +923,7 @@ pub fn player_command(
     }
     event.cancelled = true;
     event.replies.push(Text::literal(
-        "请先完成登录：/login <密码> 或 /register <密码> <确认密码>。",
+        "请先输入图片验证码，然后使用 /reg <密码> 或 /login <密码>。",
     ));
     Flow::Cancel
 }
@@ -738,12 +931,15 @@ pub fn player_command(
 pub fn register_commands(event: &mut mod_api::RegisterCommandsEvent<'_>) {
     event.commands.extend([
         Command::new("login <password:word>"),
-        Command::new("register <password:word> <confirm:word>"),
+        Command::new("l <password:word>"),
+        Command::new("register <password:word> [confirm:word]"),
+        Command::new("reg <password:word> [confirm:word]"),
+        Command::new("r <password:word> [confirm:word]"),
         Command::new("captcha <code:word>"),
     ]);
 }
 
-fn tell_usage(player: PlayerRef, host: &mut dyn ServerHost, message: &str) {
+fn tell(player: PlayerRef, host: &mut dyn ServerHost, message: &str) {
     send(player, host, message);
 }
 
@@ -754,7 +950,7 @@ fn handle_login(
     args: &[&str],
 ) {
     if args.len() != 1 {
-        tell_usage(player, host, "用法：/login <密码>");
+        tell(player, host, "用法：/login <密码> 或 /l <密码>");
         return;
     }
     let uuid = player.uuid();
@@ -762,43 +958,47 @@ fn handle_login(
     let key = normalize_name(&name);
     let now = unix_now();
     let password_hash = {
-        let state = auth.lock().unwrap_or_else(|poison| poison.into_inner());
+        let state = lock(auth);
         let Some(session) = state.sessions.get(&uuid) else {
-            tell_usage(player, host, "登录会话已失效，请重新连接。");
+            tell(player, host, "登录会话已失效，请重新连接。");
             return;
         };
         match session.phase {
             Phase::Authenticated => {
-                tell_usage(player, host, "你已经登录。");
+                tell(player, host, "你已经登录。");
                 return;
             }
-            Phase::RegisterPending => {
-                tell_usage(
+            Phase::CaptchaPending { .. } => {
+                tell(
                     player,
                     host,
-                    "该账号尚未注册，请使用 /register <密码> <确认密码>。",
+                    "请先查看地图并直接输入 2 位验证码，然后再登录。",
                 );
                 return;
             }
-            Phase::RegisterCaptchaPending { .. } | Phase::DailyCaptchaPending => {
-                tell_usage(player, host, "请先完成当前验证码：/captcha <图中字符>。");
+            Phase::RegisterPending => {
+                tell(
+                    player,
+                    host,
+                    "该账号尚未注册，请使用 /reg <密码> 或 /r <密码>。",
+                );
                 return;
             }
             Phase::LoginPending => {}
         }
         let Some(accounts) = &state.accounts else {
-            tell_usage(player, host, "账号数据不可用，请联系管理员。");
+            tell(player, host, "账号数据不可用，请联系管理员。");
             return;
         };
         let Some(account) = accounts.accounts.get(&key) else {
-            tell_usage(player, host, "账号数据不存在，请重新连接。");
+            tell(player, host, "账号数据不存在，请重新连接。");
             return;
         };
         account.password_hash.clone()
     };
 
     if !verify_password(args[0], &password_hash) {
-        let mut state = auth.lock().unwrap_or_else(|poison| poison.into_inner());
+        let mut state = lock(auth);
         let Some(session) = state.sessions.get_mut(&uuid) else {
             return;
         };
@@ -808,79 +1008,46 @@ fn handle_login(
             let _ = player.disconnect(host, Text::literal("密码错误次数过多，请重新连接后再试。"));
         } else {
             drop(state);
-            send(player, host, "密码错误，请重试。");
+            tell(player, host, "密码错误，请重试。");
         }
         return;
     }
 
-    let mut state = auth.lock().unwrap_or_else(|poison| poison.into_inner());
-    let (accounts, recent_captcha) = {
-        let Some(session) = state.sessions.get(&uuid) else {
-            return;
-        };
-        if !matches!(session.phase, Phase::LoginPending) {
-            return;
-        }
-        let Some(accounts) = state.accounts.clone() else {
-            tell_usage(player, host, "账号数据不可用，请联系管理员。");
-            return;
-        };
-        let Some(account) = accounts.accounts.get(&key).cloned() else {
-            tell_usage(player, host, "账号数据不存在，请重新连接。");
-            return;
-        };
-        let recent_captcha = account.last_captcha_at > 0
-            && now >= account.last_captcha_at
-            && now - account.last_captcha_at < CAPTCHA_VALID_FOR;
-        (accounts, recent_captcha)
+    let mut state = lock(auth);
+    let Some(mut next) = state.accounts.clone() else {
+        tell(player, host, "账号数据不可用，请联系管理员。");
+        return;
     };
-    if recent_captcha {
-        let mut next = accounts;
-        if let Some(entry) = next.accounts.get_mut(&key) {
-            entry.last_login_at = now;
-        }
-        if let Err(error) = save_accounts(host, &next) {
-            log::error!("auth: {error}");
-            tell_usage(player, host, "保存登录状态失败，请稍后重试。");
-            return;
-        }
-        state.accounts = Some(next);
-        let Some(session) = state.sessions.get_mut(&uuid) else {
-            return;
-        };
-        let saved_inventory = session.saved_inventory.take();
-        let saved_slot = session.saved_slot.take();
-        let saved_selected = session.saved_selected.take();
-        session.phase = Phase::Authenticated;
-        session.password_failures = 0;
-        session.captcha_failures = 0;
-        session.code = None;
-        session.map_id = None;
-        drop(state);
-        restore_inventory(host, player, saved_inventory, saved_slot, saved_selected);
-        send(player, host, "登录成功，欢迎回来。");
-    } else {
-        let Some(session) = state.sessions.get_mut(&uuid) else {
-            return;
-        };
-        session.phase = Phase::DailyCaptchaPending;
-        session.password_failures = 0;
-        if let Err(error) = issue_captcha(host, player, &mut state, uuid) {
-            log::error!("auth: {error}");
-            if let Some(session) = state.sessions.get_mut(&uuid) {
-                session.phase = Phase::LoginPending;
-            }
-            drop(state);
-            tell_usage(player, host, "发送验证码地图失败，请稍后重试。");
-            return;
-        }
-        drop(state);
-        send(
-            player,
-            host,
-            "密码正确。请输入 /captcha <地图中的字符> 完成本次登录。",
-        );
+    let Some(entry) = next.accounts.get_mut(&key) else {
+        tell(player, host, "账号数据不存在，请重新连接。");
+        return;
+    };
+    entry.last_login_at = now;
+    if let Err(error) = save_accounts(host, &next) {
+        log::error!("auth: {error}");
+        tell(player, host, "保存登录状态失败，请稍后重试。");
+        return;
     }
+    state.accounts = Some(next);
+    let Some(session) = state.sessions.get_mut(&uuid) else {
+        return;
+    };
+    if !matches!(session.phase, Phase::LoginPending) {
+        return;
+    }
+    let saved_inventory = session.saved_inventory.take();
+    let saved_slot = session.saved_slot.take();
+    let saved_selected = session.saved_selected.take();
+    let saved_abilities = session.saved_abilities.take();
+    session.phase = Phase::Authenticated;
+    session.password_failures = 0;
+    session.captcha_failures = 0;
+    session.code = None;
+    session.map_id = None;
+    drop(state);
+    restore_inventory(host, player, saved_inventory, saved_slot, saved_selected);
+    grant_flight(host, player, saved_abilities);
+    send(player, host, "登录成功，欢迎回来。");
 }
 
 fn handle_register(
@@ -889,90 +1056,150 @@ fn handle_register(
     player: PlayerRef,
     args: &[&str],
 ) {
-    if args.len() != 2 {
-        tell_usage(player, host, "用法：/register <密码> <确认密码>");
+    if args.is_empty() || args.len() > 2 {
+        tell(
+            player,
+            host,
+            "用法：/reg <密码> 或 /r <密码>（也可再带一次确认密码）",
+        );
         return;
     }
-    if args[0] != args[1] {
-        tell_usage(player, host, "两次输入的密码不一致。");
+    if args.len() == 2 && args[0] != args[1] {
+        tell(player, host, "两次输入的密码不一致。");
         return;
     }
-    let uuid = player.uuid();
-    {
-        let state = auth.lock().unwrap_or_else(|poison| poison.into_inner());
-        let Some(session) = state.sessions.get(&uuid) else {
-            tell_usage(player, host, "登录会话已失效，请重新连接。");
-            return;
-        };
-        if state.load_error.is_some() {
-            tell_usage(player, host, "账号数据不可用，请联系管理员。");
-            return;
-        }
-        match session.phase {
-            Phase::RegisterPending => {}
-            Phase::LoginPending => {
-                tell_usage(player, host, "该账号已注册，请使用 /login <密码>。");
-                return;
-            }
-            _ => {
-                tell_usage(player, host, "当前阶段不能注册，请先完成登录或验证码。");
-                return;
-            }
-        }
-    }
-    let hash = match hash_password(args[0]) {
-        Ok(hash) => hash,
-        Err(error) => {
-            tell_usage(player, host, &error);
-            return;
-        }
-    };
-    let mut state = auth.lock().unwrap_or_else(|poison| poison.into_inner());
-    let Some(session) = state.sessions.get_mut(&uuid) else {
-        return;
-    };
-    if !matches!(session.phase, Phase::RegisterPending) {
-        return;
-    }
-    session.phase = Phase::RegisterCaptchaPending { pending_hash: hash };
-    if let Err(error) = issue_captcha(host, player, &mut state, uuid) {
-        log::error!("auth: {error}");
-        if let Some(session) = state.sessions.get_mut(&uuid) {
-            session.phase = Phase::RegisterPending;
-        }
-        drop(state);
-        tell_usage(player, host, "发送注册验证码失败，请稍后重试。");
-        return;
-    }
-    drop(state);
-    send(player, host, "请输入 /captcha <地图中的字符> 完成注册。");
-}
-
-fn handle_captcha(
-    auth: &Mutex<AuthState>,
-    host: &mut dyn ServerHost,
-    player: PlayerRef,
-    args: &[&str],
-) {
-    if args.len() != 1 {
-        tell_usage(player, host, "用法：/captcha <地图中的字符>");
-        return;
-    }
+    let password = args[0].to_string();
     let uuid = player.uuid();
     let name = player.name(host).unwrap_or_default();
     let key = normalize_name(&name);
     let now = unix_now();
-    let input = args[0].to_ascii_uppercase();
-    let mut state = auth.lock().unwrap_or_else(|poison| poison.into_inner());
-    let Some(session) = state.sessions.get_mut(&uuid) else {
-        tell_usage(player, host, "登录会话已失效，请重新连接。");
+    {
+        let state = lock(auth);
+        if state.load_error.is_some() {
+            tell(player, host, "账号数据不可用，请联系管理员。");
+            return;
+        }
+        let Some(session) = state.sessions.get(&uuid) else {
+            tell(player, host, "登录会话已失效，请重新连接。");
+            return;
+        };
+        match session.phase {
+            Phase::CaptchaPending { .. } => {
+                tell(
+                    player,
+                    host,
+                    "请先查看地图并直接输入 2 位验证码，然后再注册。",
+                );
+                return;
+            }
+            Phase::LoginPending => {
+                tell(
+                    player,
+                    host,
+                    "该账号已注册，请使用 /login <密码> 或 /l <密码>。",
+                );
+                return;
+            }
+            Phase::Authenticated => {
+                tell(player, host, "你已经登录。");
+                return;
+            }
+            Phase::RegisterPending => {}
+        }
+        if state
+            .accounts
+            .as_ref()
+            .is_some_and(|accounts| accounts.accounts.contains_key(&key))
+        {
+            tell(player, host, "该账号已存在，请使用 /login <密码>。");
+            return;
+        }
+    }
+    let hash = match hash_password(&password) {
+        Ok(hash) => hash,
+        Err(error) => {
+            tell(player, host, &error);
+            return;
+        }
+    };
+    let mut state = lock(auth);
+    let Some(mut next) = state.accounts.clone() else {
+        tell(player, host, "账号数据不可用，请联系管理员。");
         return;
     };
-    let pending_hash = match &session.phase {
-        Phase::RegisterCaptchaPending { pending_hash } => Some(pending_hash.clone()),
-        Phase::DailyCaptchaPending => None,
+    if next.accounts.contains_key(&key) {
+        tell(player, host, "该账号已存在，请使用 /login <密码>。");
+        return;
+    }
+    {
+        let Some(session) = state.sessions.get(&uuid) else {
+            return;
+        };
+        if !matches!(session.phase, Phase::RegisterPending) {
+            return;
+        }
+    }
+    next.accounts.insert(
+        key.clone(),
+        Account {
+            username: name.clone(),
+            password_hash: hash,
+            registered_at: now,
+            last_login_at: now,
+            last_captcha_at: now,
+        },
+    );
+    if let Err(error) = save_accounts(host, &next) {
+        log::error!("auth: {error}");
+        tell(player, host, "保存账号失败，请稍后重试。");
+        return;
+    }
+    state.accounts = Some(next);
+    let Some(session) = state.sessions.get_mut(&uuid) else {
+        return;
+    };
+    let saved_inventory = session.saved_inventory.take();
+    let saved_slot = session.saved_slot.take();
+    let saved_selected = session.saved_selected.take();
+    let saved_abilities = session.saved_abilities.take();
+    session.phase = Phase::Authenticated;
+    session.password_failures = 0;
+    session.captcha_failures = 0;
+    session.code = None;
+    session.map_id = None;
+    drop(state);
+    restore_inventory(host, player, saved_inventory, saved_slot, saved_selected);
+    grant_flight(host, player, saved_abilities);
+    send(
+        player,
+        host,
+        format!(
+            "注册成功！请记住：你的密码是「{password}」。下次登录请使用 /login {password} 或 /l {password}。"
+        ),
+    );
+}
+
+fn handle_captcha_input(
+    auth: &Mutex<AuthState>,
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+    input: &str,
+) {
+    let uuid = player.uuid();
+    let input = input.trim().to_ascii_uppercase();
+    if input.is_empty() || input.len() > CAPTCHA_LEN {
+        tell(player, host, "请直接输入地图上的 2 位字母或数字。");
+        return;
+    }
+    let mut state = lock(auth);
+    let Some(session) = state.sessions.get_mut(&uuid) else {
+        tell(player, host, "登录会话已失效，请重新连接。");
+        return;
+    };
+    let next = match &session.phase {
+        Phase::CaptchaPending { next } => next.clone(),
         _ => {
-            tell_usage(player, host, "当前没有等待输入的验证码。");
+            tell(player, host, "当前没有等待输入的验证码。");
             return;
         }
     };
@@ -981,14 +1208,15 @@ fn handle_captcha(
         if session.captcha_failures >= CAPTCHA_FAIL_LIMIT {
             if let Err(error) = issue_captcha(host, player, &mut state, uuid) {
                 log::error!("auth: {error}");
-                tell_usage(player, host, "验证码错误，且更换验证码失败，请重新连接。");
+                drop(state);
+                tell(player, host, "验证码错误，且更换验证码失败，请重新连接。");
                 return;
             }
             drop(state);
             send(
                 player,
                 host,
-                "验证码连续错误 5 次，已更换新地图，请重新查看并输入 /captcha <字符>。",
+                "验证码连续错误 5 次，已更换新地图，请重新查看并直接输入。",
             );
         } else {
             let remaining = CAPTCHA_FAIL_LIMIT - session.captcha_failures;
@@ -1001,64 +1229,49 @@ fn handle_captcha(
         }
         return;
     }
-
-    let mut next = match state.accounts.clone() {
-        Some(accounts) => accounts,
-        None => {
-            tell_usage(player, host, "账号数据不可用，请联系管理员。");
-            return;
-        }
+    let ip = session.real_ip.clone();
+    let now = unix_now();
+    let today = now / 86_400;
+    let Some(mut accounts) = state.accounts.clone() else {
+        tell(player, host, "账号数据不可用，请联系管理员。");
+        return;
     };
-    let result = if let Some(hash) = pending_hash {
-        if next.accounts.contains_key(&key) {
-            Err("该账号已存在，请使用 /login <密码>。".to_string())
-        } else {
-            next.accounts.insert(
-                key.clone(),
-                Account {
-                    username: name.clone(),
-                    password_hash: hash,
-                    registered_at: now,
-                    last_login_at: now,
-                    last_captcha_at: now,
-                },
-            );
-            save_accounts(host, &next)
-        }
-    } else {
-        match next.accounts.get_mut(&key) {
-            Some(account) => {
-                account.last_captcha_at = now;
-                account.last_login_at = now;
-                save_accounts(host, &next)
-            }
-            None => Err("账号数据不存在，请重新连接。".to_string()),
-        }
-    };
-    if let Err(error) = result {
+    accounts.captcha_ips.insert(ip, today);
+    if let Some(account) = accounts
+        .accounts
+        .get_mut(&normalize_name(&player.name(host).unwrap_or_default()))
+    {
+        account.last_captcha_at = now;
+    }
+    if let Err(error) = save_accounts(host, &accounts) {
         log::error!("auth: {error}");
-        tell_usage(player, host, &error);
+        tell(player, host, "保存验证码状态失败，请稍后重试。");
         return;
     }
-    state.accounts = Some(next);
+    state.accounts = Some(accounts);
     let Some(session) = state.sessions.get_mut(&uuid) else {
         return;
     };
-    let saved_inventory = session.saved_inventory.take();
-    let saved_slot = session.saved_slot.take();
-    let saved_selected = session.saved_selected.take();
-    session.phase = Phase::Authenticated;
+    session.phase = match next {
+        CaptchaNext::Register => Phase::RegisterPending,
+        CaptchaNext::Login => Phase::LoginPending,
+    };
     session.code = None;
     session.map_id = None;
     session.captcha_failures = 0;
-    session.password_failures = 0;
     drop(state);
-    restore_inventory(host, player, saved_inventory, saved_slot, saved_selected);
-    send(
-        player,
-        host,
-        "验证成功，登录完成。欢迎进入 Horizon 服务器！",
-    );
+    match next {
+        CaptchaNext::Register => send(
+            player,
+            host,
+            "验证码正确。请设置密码：/reg <密码> 或 /r <密码>。",
+        ),
+        CaptchaNext::Login => send(
+            player,
+            host,
+            "验证码正确。请输入 /login <密码> 或 /l <密码> 登录。",
+        ),
+    }
 }
 
 pub fn registered_player_command(
@@ -1076,9 +1289,19 @@ pub fn registered_player_command(
     }
     let args: Vec<&str> = parts.collect();
     match root {
-        "login" => handle_login(auth, host, event.player, &args),
-        "register" => handle_register(auth, host, event.player, &args),
-        "captcha" => handle_captcha(auth, host, event.player, &args),
+        "login" | "l" => handle_login(auth, host, event.player, &args),
+        "register" | "reg" | "r" => handle_register(auth, host, event.player, &args),
+        "captcha" => {
+            if args.len() == 1 {
+                handle_captcha_input(auth, host, event.player, args[0]);
+            } else {
+                tell(
+                    event.player,
+                    host,
+                    "用法：/captcha <字符>，或直接在聊天栏输入验证码。",
+                );
+            }
+        }
         _ => {}
     }
     event.cancelled = true;
@@ -1177,23 +1400,32 @@ pub fn player_switch_hotbar_slot_pre(
     }
 }
 
+pub fn real_ip_of(auth: &Mutex<AuthState>, player: u128) -> Option<String> {
+    let state = lock(auth);
+    state
+        .sessions
+        .get(&player)
+        .map(|session| session.real_ip.clone())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn captcha_uses_only_unambiguous_characters() {
+    fn captcha_uses_two_unambiguous_characters() {
         let code = generate_captcha().unwrap();
-        assert_eq!(code.len(), 5);
+        assert_eq!(code.chars().count(), CAPTCHA_LEN);
         assert!(code.chars().all(|c| CAPTCHA_CHARSET.contains(&(c as u8))));
     }
 
     #[test]
-    fn captcha_image_has_the_map_size_and_contrast() {
-        let pixels = draw_captcha("AB234", &[0x55; 16]);
+    fn captcha_image_has_noise_and_contrast() {
+        let pixels = draw_captcha("AB", &[0x55; 32]);
         assert_eq!(pixels.len(), MAP_LEN);
         assert!(pixels.iter().any(|pixel| *pixel == MAP_FOREGROUND));
         assert!(pixels.iter().any(|pixel| *pixel == MAP_BACKGROUND));
+        assert!(pixels.iter().any(|pixel| *pixel == MAP_BORDER));
     }
 
     #[test]
