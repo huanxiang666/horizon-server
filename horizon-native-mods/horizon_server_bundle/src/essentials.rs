@@ -293,6 +293,10 @@ fn handle_rtp(state: &Mutex<EssentialsState>, host: &mut dyn ServerHost, player:
         .entity()
         .teleport_to_level(host, &dimension, [x, 120.0, z], Some([yaw, 0.0]));
     if ok {
+        // The destination chunk is not known before teleporting; land from y=120
+        // without fall damage while the client loads the terrain.
+        player.entity().set_fall_distance(host, 0.0);
+        player.entity().set_invulnerable_time(host, 120);
         send(
             player,
             host,
