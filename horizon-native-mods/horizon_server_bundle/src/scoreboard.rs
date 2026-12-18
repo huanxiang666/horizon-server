@@ -65,22 +65,6 @@ fn save_file(host: &mut dyn ServerHost, file: &SidebarFile) -> Result<(), String
         .map_err(|error| format!("保存计分板配置失败: {error}"))
 }
 
-fn server_motd() -> String {
-    let Ok(text) = std::fs::read_to_string("server.toml") else {
-        return "Horizon 服务器".to_string();
-    };
-    for line in text.lines() {
-        let trimmed = line.trim_start();
-        if let Some(rest) = trimmed.strip_prefix("motd = ") {
-            let rest = rest.split('#').next().unwrap_or(rest).trim();
-            if rest.starts_with('"') && rest.ends_with('"') && rest.len() >= 2 {
-                return rest[1..rest.len() - 1].to_string();
-            }
-        }
-    }
-    "Horizon 服务器".to_string()
-}
-
 fn memory_mb() -> u64 {
     let Ok(text) = std::fs::read_to_string("/proc/self/status") else {
         return 0;
@@ -114,7 +98,10 @@ fn current_server_name(state: &mut ScoreboardState, host: &mut dyn ServerHost) -
             Err(error) => log::warn!("scoreboard: {error}"),
         }
     }
-    state.custom_name.clone().unwrap_or_else(server_motd)
+    state
+        .custom_name
+        .clone()
+        .unwrap_or_else(|| "花式生存".to_string())
 }
 
 pub fn set_server_name(
@@ -170,6 +157,7 @@ pub fn tick(
     let start = economy::start_balance(economy_state, host);
     let memory = memory_mb();
     let players = host.players().server_players();
+    let online = players.len();
     for player in players {
         let Some(player_name) = player.name(host) else {
             continue;
@@ -179,11 +167,15 @@ pub fn tick(
         let sidebar = Sidebar::new(
             styled(server_name.clone(), "gold"),
             vec![
-                SidebarLine::new(styled(format!("服务器 {server_name}"), "yellow"), None),
-                SidebarLine::new(styled(format!("延迟 {latency} ms"), "aqua"), None),
-                SidebarLine::new(styled(format!("内存 {memory} MB"), "green"), None),
-                SidebarLine::new(styled(format!("TPS {tps:.1}"), "yellow"), None),
-                SidebarLine::new(styled(format!("金币 {balance}"), "gold"), None),
+                SidebarLine::new(styled("────────────────", "dark_gray"), None),
+                SidebarLine::new(styled(format!("◆ 玩家 {player_name}"), "white"), None),
+                SidebarLine::new(styled(format!("◆ 延迟 {latency} ms"), "aqua"), None),
+                SidebarLine::new(styled(format!("◆ 金币 {balance}"), "gold"), None),
+                SidebarLine::new(styled(format!("◆ 内存 {memory} MB"), "green"), None),
+                SidebarLine::new(styled(format!("◆ TPS {tps:.1}"), "yellow"), None),
+                SidebarLine::new(styled(format!("◆ 在线 {online}/20"), "light_purple"), None),
+                SidebarLine::new(styled("────────────────", "dark_gray"), None),
+                SidebarLine::new(styled("花式生存 · 双平台互通", "gray"), None),
             ],
         );
         if let Err(error) = player.set_sidebar(host, Some(sidebar)) {

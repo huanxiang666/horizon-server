@@ -9,6 +9,7 @@ mod menu;
 mod protection;
 mod real_ip;
 mod scoreboard;
+mod vip;
 
 use mod_api::__private::native::BuiltMod;
 use mod_api::{
@@ -37,6 +38,7 @@ pub struct ServerBundle {
     floodgate: Mutex<floodgate::FloodgateState>,
     menu: Mutex<menu::MenuState>,
     scoreboard: Mutex<scoreboard::ScoreboardState>,
+    vip: Mutex<vip::VipState>,
 }
 
 #[mod_api::__subscriptions]
@@ -80,7 +82,12 @@ impl Hooks for ServerBundle {
     }
 
     fn server_chat(&self, host: &mut dyn ServerHost, event: &mut ServerChatEvent<'_>) -> Flow {
-        auth::server_chat(&self.auth, host, event)
+        let flow = auth::server_chat(&self.auth, host, event);
+        if matches!(flow, Flow::Cancel) {
+            return flow;
+        }
+        vip::server_chat(&self.vip, host, event);
+        Flow::Continue
     }
 
     fn player_command(
@@ -94,6 +101,7 @@ impl Hooks for ServerBundle {
     fn register_commands(&self, _host: &mut dyn ServerHost, event: &mut RegisterCommandsEvent<'_>) {
         auth::register_commands(event);
         menu::register_commands(event);
+        vip::register_commands(event);
         essentials::register_commands(event);
     }
 
@@ -107,6 +115,10 @@ impl Hooks for ServerBundle {
             return flow;
         }
         let flow = menu::registered_player_command(&self.menu, &self.auth, host, event);
+        if matches!(flow, Flow::Cancel) {
+            return flow;
+        }
+        let flow = vip::registered_player_command(&self.vip, &self.auth, host, event);
         if matches!(flow, Flow::Cancel) {
             return flow;
         }
@@ -141,8 +153,12 @@ impl Hooks for ServerBundle {
         auth::right_click_block(&self.auth, event)
     }
 
-    fn use_item_on_block(&self, _host: HostSide<'_>, event: &mut UseItemOnBlockEvent<'_>) -> Flow {
-        auth::use_item_on_block(&self.auth, event)
+    fn use_item_on_block(&self, host: HostSide<'_>, event: &mut UseItemOnBlockEvent<'_>) -> Flow {
+        let flow = auth::use_item_on_block(&self.auth, event);
+        if matches!(flow, Flow::Cancel) {
+            return flow;
+        }
+        menu::use_item_on_block(&self.menu, &self.auth, host, event)
     }
 
     fn left_click_block(&self, host: &mut dyn ServerHost, event: &mut LeftClickBlockEvent) -> Flow {
@@ -163,6 +179,7 @@ impl Hooks for ServerBundle {
             &self.auth,
             &self.economy,
             &self.essentials,
+            &self.vip,
             host,
             event,
         );

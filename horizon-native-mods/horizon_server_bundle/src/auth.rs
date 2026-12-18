@@ -51,6 +51,11 @@ struct AccountsFile {
     accounts: BTreeMap<String, Account>,
     #[serde(default)]
     captcha_ips: BTreeMap<String, u64>,
+    /// Names whose last successful login came from this exact real IP. Rejoining
+    /// from the same address skips the password prompt; a changed IP falls back
+    /// to captcha + password.
+    #[serde(default)]
+    auto_login_ips: BTreeMap<String, String>,
 }
 
 impl Default for AccountsFile {
@@ -59,6 +64,7 @@ impl Default for AccountsFile {
             version: 1,
             accounts: BTreeMap::new(),
             captcha_ips: BTreeMap::new(),
+            auto_login_ips: BTreeMap::new(),
         }
     }
 }
@@ -681,6 +687,7 @@ pub fn player_logged_in(
             );
             drop(state);
             grant_flight(host, player, None);
+            crate::menu::give_clock(host, player);
             send(player, host, "Floodgate 身份验证通过，欢迎进入服务器。");
             return;
         }
@@ -699,6 +706,52 @@ pub fn player_logged_in(
         );
         restore_abilities(host, player, old.saved_abilities);
         state = lock(auth);
+    }
+    let auto_login = state.accounts.as_ref().is_some_and(|accounts| {
+        accounts.accounts.contains_key(&key)
+            && accounts
+                .auto_login_ips
+                .get(&key)
+                .is_some_and(|ip| ip == &real_ip)
+    });
+    if auto_login {
+        if let Some(old) = state.sessions.remove(&event.player) {
+            drop(state);
+            restore_inventory(
+                host,
+                player,
+                old.saved_inventory,
+                old.saved_slot,
+                old.saved_selected,
+            );
+            restore_abilities(host, player, old.saved_abilities);
+            state = lock(auth);
+        }
+        state.sessions.insert(
+            event.player,
+            Session {
+                phase: Phase::Authenticated,
+                deadline: Instant::now() + SESSION_TIMEOUT,
+                map_id: None,
+                code: None,
+                saved_inventory: None,
+                saved_slot: None,
+                saved_selected: None,
+                saved_abilities: None,
+                captcha_failures: 0,
+                password_failures: 0,
+                real_ip,
+            },
+        );
+        drop(state);
+        grant_flight(host, player, None);
+        crate::menu::give_clock(host, player);
+        send(
+            player,
+            host,
+            "已识别本机登录会话（IP 未变），自动登录成功。",
+        );
+        return;
     }
     let saved_inventory = match player.take_inventory(host) {
         Ok(items) => Some(items),
@@ -869,31 +922,10 @@ pub fn server_tick(
             }
         }
     }
-    let pending: Vec<u128> = {
-        let state = lock(auth);
-        state
-            .sessions
-            .iter()
-            .filter(|(_, session)| !matches!(session.phase, Phase::Authenticated))
-            .map(|(uuid, _)| *uuid)
-            .collect()
-    };
-    for uuid in pending {
-        let Some(player) = host.player(uuid) else {
-            continue;
-        };
-        lock_unauthenticated(host, player);
-        if let Some((spawn, _)) = spawn_position(host, player) {
-            if let Some(pos) = player.entity().position(host) {
-                let dx = pos[0] - spawn[0];
-                let dy = pos[1] - spawn[1];
-                let dz = pos[2] - spawn[2];
-                if dx * dx + dy * dy + dz * dz > 0.25 {
-                    let _ = teleport_to_spawn(host, player);
-                }
-            }
-        }
-    }
+    // Do not re-teleport pending players every tick: a server position packet
+    // resets the client camera, which made the captcha map impossible to turn
+    // toward. They are teleported once on join and kept invulnerable/locked in
+    // the login handler; rotation and movement stay under the client's control.
 }
 
 pub fn player_move(
@@ -948,7 +980,10 @@ fn command_root(command: &str) -> &str {
 }
 
 fn is_auth_command(root: &str) -> bool {
-    matches!(root, "login" | "l" | "register" | "reg" | "r" | "captcha")
+    matches!(
+        root,
+        "login" | "l" | "register" | "reg" | "r" | "captcha" | "cp" | "changepassword"
+    )
 }
 
 pub fn player_command(
@@ -975,6 +1010,8 @@ pub fn register_commands(event: &mut mod_api::RegisterCommandsEvent<'_>) {
         Command::new("reg <password:word> [confirm:word]"),
         Command::new("r <password:word> [confirm:word]"),
         Command::new("captcha <code:word>"),
+        Command::new("cp <old:word> <new:word>"),
+        Command::new("changepassword <old:word> <new:word>"),
     ]);
 }
 
@@ -1062,6 +1099,13 @@ fn handle_login(
         return;
     };
     entry.last_login_at = now;
+    let real_ip = {
+        let Some(session) = state.sessions.get(&uuid) else {
+            return;
+        };
+        session.real_ip.clone()
+    };
+    next.auto_login_ips.insert(key.clone(), real_ip);
     if needs_password_upgrade(&entry.password_hash) {
         match hash_password(args[0]) {
             Ok(upgraded) => entry.password_hash = upgraded,
@@ -1092,6 +1136,7 @@ fn handle_login(
     drop(state);
     restore_inventory(host, player, saved_inventory, saved_slot, saved_selected);
     grant_flight(host, player, saved_abilities);
+    crate::menu::give_clock(host, player);
     send(player, host, "登录成功，欢迎回来。");
 }
 
@@ -1184,6 +1229,13 @@ fn handle_register(
             return;
         }
     }
+    let real_ip = {
+        let Some(session) = state.sessions.get(&uuid) else {
+            return;
+        };
+        session.real_ip.clone()
+    };
+    next.auto_login_ips.insert(key.clone(), real_ip);
     next.accounts.insert(
         key.clone(),
         Account {
@@ -1215,6 +1267,7 @@ fn handle_register(
     drop(state);
     restore_inventory(host, player, saved_inventory, saved_slot, saved_selected);
     grant_flight(host, player, saved_abilities);
+    crate::menu::give_clock(host, player);
     send(
         player,
         host,
@@ -1319,6 +1372,59 @@ fn handle_captcha_input(
     }
 }
 
+fn handle_change_password(
+    auth: &Mutex<AuthState>,
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+    args: &[&str],
+) {
+    if args.len() != 2 {
+        tell(
+            player,
+            host,
+            "用法：/cp <旧密码> <新密码>（新密码至少 8 位）",
+        );
+        return;
+    }
+    if !is_authenticated(auth, player.uuid()) {
+        tell(player, host, "请先登录后再修改密码。");
+        return;
+    }
+    let name = player.name(host).unwrap_or_default();
+    let key = normalize_name(&name);
+    let mut state = lock(auth);
+    let Some(mut next) = state.accounts.clone() else {
+        tell(player, host, "账号数据不可用，请联系管理员。");
+        return;
+    };
+    let Some(account) = next.accounts.get(&key).cloned() else {
+        tell(player, host, "账号数据不存在。");
+        return;
+    };
+    if !verify_password(args[0], &account.password_hash, &name) {
+        tell(player, host, "旧密码错误。");
+        return;
+    }
+    let new_hash = match hash_password(args[1]) {
+        Ok(hash) => hash,
+        Err(error) => {
+            tell(player, host, &error);
+            return;
+        }
+    };
+    if let Some(entry) = next.accounts.get_mut(&key) {
+        entry.password_hash = new_hash;
+    }
+    if let Err(error) = save_accounts(host, &next) {
+        log::error!("auth: {error}");
+        tell(player, host, "保存新密码失败，请稍后重试。");
+        return;
+    }
+    state.accounts = Some(next);
+    drop(state);
+    tell(player, host, "密码修改成功，下次登录请使用新密码。");
+}
+
 pub fn registered_player_command(
     auth: &Mutex<AuthState>,
     host: &mut dyn ServerHost,
@@ -1347,6 +1453,7 @@ pub fn registered_player_command(
                 );
             }
         }
+        "cp" | "changepassword" => handle_change_password(auth, host, event.player, &args),
         _ => {}
     }
     event.cancelled = true;
