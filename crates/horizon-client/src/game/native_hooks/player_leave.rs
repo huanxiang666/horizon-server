@@ -1,7 +1,7 @@
 //! The leave notification shared by closed connections and kicked fake players.
 
 use super::Game;
-use horizon_client::{lan::guest::Guest, text::Text};
+use horizon_client::lan::guest::Guest;
 
 impl Game<'_> {
     /// Report a normal leave after the hub removed the guest and broadcast its leave line.
@@ -44,13 +44,6 @@ impl Game<'_> {
                     &format!("System chat: {} left the game", guest.name),
                 );
             }
-        } else if self.player.is_some() && guest.placed && !guest.quiet_leave {
-            // ServerGamePacketListenerImpl.removePlayerFromWorld.
-            let who = self.player_text(&guest.name, guest.uuid);
-            self.system_message(
-                Text::translate("multiplayer.player.left", &[who])
-                    .with_color(horizon_client::text::YELLOW),
-            );
         }
         if guest.placed
             && self

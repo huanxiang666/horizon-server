@@ -2796,21 +2796,6 @@ impl Game<'_> {
                                 &format!("System chat: {} joined the game", g.name),
                             );
                         }
-                    } else if self.player.is_some()
-                        && let Some(g) = host.hub.guest(conn)
-                        && g.placed
-                    {
-                        // The host's chat hears of the newcomer as the guests do.
-                        let (uuid, name) = (g.uuid, g.name.clone());
-                        let who = self.player_text(&name, uuid);
-                        let joined = match renamed {
-                            Some(old) => Text::translate(
-                                "multiplayer.player.joined.renamed",
-                                &[who, Text::literal(old)],
-                            ),
-                            None => Text::translate("multiplayer.player.joined", &[who]),
-                        };
-                        self.system_message(joined.with_color(horizon_client::text::YELLOW));
                     }
                     if let Some((uuid, name)) = self
                         .lan
