@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 mod auth;
+mod claims;
 mod economy;
 mod essentials;
 mod floodgate;
@@ -39,6 +40,7 @@ pub struct ServerBundle {
     menu: Mutex<menu::MenuState>,
     scoreboard: Mutex<scoreboard::ScoreboardState>,
     vip: Mutex<vip::VipState>,
+    claims: Mutex<claims::ClaimState>,
 }
 
 #[mod_api::__subscriptions]
@@ -74,6 +76,7 @@ impl Hooks for ServerBundle {
     fn server_tick(&self, host: &mut dyn ServerHost, event: &mut ServerTickEvent<'_>) {
         auth::server_tick(&self.auth, host, event);
         essentials::server_tick(&self.essentials, host, event);
+        claims::server_tick(&self.claims, host, event);
         scoreboard::tick(&self.scoreboard, &self.economy, host, event);
     }
 
@@ -102,6 +105,7 @@ impl Hooks for ServerBundle {
         auth::register_commands(event);
         menu::register_commands(event);
         vip::register_commands(event);
+        claims::register_commands(event);
         essentials::register_commands(event);
     }
 
@@ -122,6 +126,10 @@ impl Hooks for ServerBundle {
         if matches!(flow, Flow::Cancel) {
             return flow;
         }
+        let flow = claims::registered_player_command(&self.claims, &self.auth, host, event);
+        if matches!(flow, Flow::Cancel) {
+            return flow;
+        }
         essentials::registered_player_command(
             &self.auth,
             &self.essentials,
@@ -137,12 +145,19 @@ impl Hooks for ServerBundle {
         if matches!(flow, Flow::Cancel) {
             return flow;
         }
-        protection::break_block(host, event)
+        let flow = protection::break_block(host, event);
+        if matches!(flow, Flow::Cancel) {
+            return flow;
+        }
+        claims::break_block(&self.claims, host, event)
     }
 
     fn entity_place(&self, host: &mut dyn ServerHost, event: &mut EntityPlaceEvent) -> Flow {
         let flow = protection::entity_place(host, event);
-        flow
+        if matches!(flow, Flow::Cancel) {
+            return flow;
+        }
+        claims::entity_place(&self.claims, host, event)
     }
 
     fn attack_entity(&self, host: &mut dyn ServerHost, event: &mut AttackEntityEvent<'_>) -> Flow {
@@ -180,6 +195,7 @@ impl Hooks for ServerBundle {
             &self.economy,
             &self.essentials,
             &self.vip,
+            &self.claims,
             host,
             event,
         );

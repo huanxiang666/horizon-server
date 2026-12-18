@@ -196,6 +196,35 @@ fn open_menu(
         &["查看当前在线玩家", "左键刷新列表"],
     );
     items[22] = item(host, "minecraft:barrier", "关闭", "red", &["关闭菜单"]);
+    items[23] = item(
+        host,
+        "minecraft:feather",
+        "飞行模式",
+        "aqua",
+        &["普通玩家也可使用", "/fly 或点击切换飞行"],
+    );
+    items[24] = item(
+        host,
+        "minecraft:oak_sapling",
+        "我的领地",
+        "green",
+        &[
+            "一键回到自己的领地中心",
+            "/claim 圈地 50×50",
+            "有效期 30 天",
+        ],
+    );
+    items[25] = item(
+        host,
+        "minecraft:grass_block",
+        "圈地 50×50",
+        "green",
+        &[
+            "需要在 |X| 或 |Z| ≥ 10000",
+            "/claim 创建 / 续期",
+            "/claim add/remove 同伙",
+        ],
+    );
     let title = styled("花式生存 · 主菜单", "gold", true);
     match host.open_menu(player.uuid(), 6, title, items, MenuReplace::CloseFirst) {
         Ok(Some(window)) => {
@@ -217,6 +246,7 @@ fn click(
     economy: &Mutex<EconomyState>,
     essentials_state: &Mutex<EssentialsState>,
     vip_state: &Mutex<crate::vip::VipState>,
+    claims_state: &Mutex<crate::claims::ClaimState>,
     host: &mut dyn ServerHost,
     event: &MenuClickedEvent,
 ) {
@@ -290,7 +320,7 @@ fn click(
             let _ = player.tell(
                 host,
                 styled(
-                    "会员玩家：/prefix 设置彩色聊天前缀；会员专属玩法陆续开放。",
+                    "会员玩家：/color <颜色> 或 #RRGGBB 设置聊天字体颜色；VIP 由 OP /vip 授权。",
                     "aqua",
                     false,
                 ),
@@ -324,6 +354,9 @@ fn click(
         22 => {
             host.close_menu(event.uuid);
         }
+        23 => essentials::menu_fly(host, player),
+        24 => crate::claims::menu_claim_home(claims_state, host, player),
+        25 => crate::claims::menu_claim_create(claims_state, host, player),
         _ => {}
     }
     let _ = auth;
@@ -391,6 +424,7 @@ pub fn menu_clicked(
     economy: &Mutex<EconomyState>,
     essentials_state: &Mutex<EssentialsState>,
     vip_state: &Mutex<crate::vip::VipState>,
+    claims_state: &Mutex<crate::claims::ClaimState>,
     host: &mut dyn ServerHost,
     event: &MenuClickedEvent,
 ) {
@@ -400,6 +434,7 @@ pub fn menu_clicked(
         economy,
         essentials_state,
         vip_state,
+        claims_state,
         host,
         event,
     );

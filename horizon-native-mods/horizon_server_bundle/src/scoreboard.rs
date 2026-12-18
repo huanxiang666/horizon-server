@@ -178,6 +178,27 @@ pub fn tick(
                 SidebarLine::new(styled("花式生存 · 双平台互通", "gray"), None),
             ],
         );
+        let header = styled("花式生存 · Horizon", "gold")
+            .append(Text::literal("\n"))
+            .append(styled("Java / 基岩互通", "aqua"));
+        let footer = styled(format!("延迟 {latency} ms  |  金币 {balance}"), "gray")
+            .append(Text::literal("\n"))
+            .append(styled(
+                format!("在线 {online} 人  |  QQ群 661473263"),
+                "gray",
+            ));
+        if let Err(error) = player.tab_list(host, &header, &footer) {
+            log::warn!(
+                "scoreboard: could not set tab list for {}: {error}",
+                player.uuid()
+            );
+        }
+        if let Err(error) = player.set_list_name(host, Some(styled(player_name.clone(), "white"))) {
+            log::warn!(
+                "scoreboard: could not set tab name for {}: {error}",
+                player.uuid()
+            );
+        }
         if let Err(error) = player.set_sidebar(host, Some(sidebar)) {
             log::warn!("scoreboard: could not update {}: {error}", player.uuid());
         }

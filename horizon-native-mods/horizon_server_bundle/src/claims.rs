@@ -1,0 +1,546 @@
+//! Player land claims: a 50×50 area beyond 10,000 blocks, 30 days, members
+//! and action-bar notices when another player enters. Claims live in
+//! `claims.json` inside the world's mod data.
+
+use crate::auth::{self, AuthState};
+use mod_api::{
+    BreakBlockEvent, Command, ConfigFileError, ConfigPath, EntityPlaceEvent, Flow, PlayerRef,
+    RegisteredPlayerCommandEvent, ServerHost, ServerTickEvent, ServerTickPhase, Text,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const CLAIM_FILE: &str = "claims.json";
+const CLAIM_TIME: u64 = 30 * 86_400;
+const CLAIM_HALF: f64 = 25.0;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Claim {
+    id: u64,
+    owner_uuid: String,
+    owner_name: String,
+    dimension: String,
+    home: [f64; 3],
+    min_x: i32,
+    max_x: i32,
+    min_z: i32,
+    max_z: i32,
+    expires_at: u64,
+    #[serde(default)]
+    members: Vec<String>,
+}
+
+impl Claim {
+    fn contains(&self, x: f64, z: f64) -> bool {
+        x >= f64::from(self.min_x)
+            && x <= f64::from(self.max_x) + 1.0
+            && z >= f64::from(self.min_z)
+            && z <= f64::from(self.max_z) + 1.0
+    }
+
+    fn is_owner(&self, name: &str) -> bool {
+        self.owner_name.eq_ignore_ascii_case(name)
+    }
+
+    fn is_member(&self, name: &str) -> bool {
+        self.members
+            .iter()
+            .any(|member| member.eq_ignore_ascii_case(name))
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct ClaimsFile {
+    #[serde(default)]
+    version: u32,
+    #[serde(default)]
+    claims: Vec<Claim>,
+    #[serde(default)]
+    next_id: u64,
+}
+
+#[derive(Debug, Default)]
+pub struct ClaimState {
+    file: Option<ClaimsFile>,
+    load_error: Option<String>,
+    last_claim: BTreeMap<u128, u64>,
+}
+
+fn lock(state: &Mutex<ClaimState>) -> std::sync::MutexGuard<'_, ClaimState> {
+    state.lock().unwrap_or_else(|poison| poison.into_inner())
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|value| value.as_secs())
+        .unwrap_or(0)
+}
+
+fn normalize(name: &str) -> String {
+    name.to_ascii_lowercase()
+}
+
+fn player_key(player: PlayerRef) -> String {
+    format!("{:032x}", player.uuid())
+}
+
+fn load(host: &mut dyn ServerHost) -> Result<ClaimsFile, String> {
+    let path = ConfigPath::new(CLAIM_FILE).map_err(|error| error.to_string())?;
+    match host.world_data_files().read(&path) {
+        Ok(bytes) => {
+            serde_json::from_slice(&bytes).map_err(|error| format!("领地数据格式错误: {error}"))
+        }
+        Err(ConfigFileError::NotFound) => Ok(ClaimsFile::default()),
+        Err(error) => Err(format!("读取领地数据失败: {error}")),
+    }
+}
+
+fn ensure(state: &mut ClaimState, host: &mut dyn ServerHost) {
+    if state.file.is_some() || state.load_error.is_some() {
+        return;
+    }
+    match load(host) {
+        Ok(mut file) => {
+            if file.version == 0 {
+                file.version = 1;
+            }
+            let current = now();
+            let max_id = file.claims.iter().map(|claim| claim.id).max().unwrap_or(0);
+            file.next_id = file.next_id.max(max_id + 1);
+            file.claims.retain(|claim| claim.expires_at > current);
+            state.file = Some(file);
+        }
+        Err(error) => {
+            log::error!("claims: {error}");
+            state.load_error = Some(error);
+        }
+    }
+}
+
+fn save(state: &mut ClaimState, host: &mut dyn ServerHost) -> Result<(), String> {
+    let Some(file) = state.file.as_ref() else {
+        return Err("领地数据未加载".to_string());
+    };
+    let path = ConfigPath::new(CLAIM_FILE).map_err(|error| error.to_string())?;
+    let bytes = serde_json::to_vec_pretty(file).map_err(|error| error.to_string())?;
+    host.world_data_files()
+        .write(&path, &bytes)
+        .map_err(|error| format!("保存领地数据失败: {error}"))
+}
+
+fn tell(player: PlayerRef, host: &mut dyn ServerHost, message: impl Into<String>) {
+    if let Err(error) = player.tell(host, Text::literal(message)) {
+        log::warn!("claims: message failed: {error}");
+    }
+}
+
+fn current_claim<'a>(file: &'a ClaimsFile, x: f64, z: f64) -> Option<&'a Claim> {
+    let current = now();
+    file.claims
+        .iter()
+        .find(|claim| claim.expires_at > current && claim.contains(x, z))
+}
+
+fn position(player: PlayerRef, host: &dyn ServerHost) -> Option<[f64; 3]> {
+    player.entity().position(host)
+}
+
+fn teleport_home(claim: &Claim, host: &mut dyn ServerHost, player: PlayerRef) -> bool {
+    let ok = player
+        .entity()
+        .teleport_to_level(host, &claim.dimension, claim.home, None);
+    if ok {
+        player.entity().set_fall_distance(host, 0.0);
+        player.entity().set_invulnerable_time(host, 100);
+    }
+    ok
+}
+
+fn create_or_renew(state: &Mutex<ClaimState>, host: &mut dyn ServerHost, player: PlayerRef) {
+    let name = player.name(host).unwrap_or_default();
+    let Some(pos) = position(player, host) else {
+        tell(player, host, "无法读取当前位置。");
+        return;
+    };
+    if pos[0].abs() < 10_000.0 && pos[2].abs() < 10_000.0 {
+        tell(player, host, "只能在 |X| 或 |Z| ≥ 10000 的远郊圈地。");
+        return;
+    }
+    let mut state = lock(state);
+    ensure(&mut state, host);
+    if let Some(error) = &state.load_error {
+        tell(player, host, format!("领地数据不可用：{error}"));
+        return;
+    }
+    let expires = now() + CLAIM_TIME;
+    let owner = player_key(player);
+    let Some(file) = state.file.as_mut() else {
+        return;
+    };
+    if let Some(existing) = file
+        .claims
+        .iter_mut()
+        .find(|claim| claim.owner_uuid == owner && claim.expires_at > now())
+    {
+        existing.expires_at = expires;
+        existing.home = pos;
+        let id = existing.id;
+        if let Err(error) = save(&mut state, host) {
+            tell(player, host, error);
+            return;
+        }
+        tell(player, host, format!("领地 #{id} 已续期 30 天。"));
+        return;
+    }
+    let min_x = pos[0].floor() as i32 - CLAIM_HALF as i32;
+    let min_z = pos[2].floor() as i32 - CLAIM_HALF as i32;
+    let claim = Claim {
+        id: file.next_id,
+        owner_uuid: owner,
+        owner_name: name,
+        dimension: player
+            .dimension(host)
+            .map(|value| value.to_string())
+            .unwrap_or_else(|| "minecraft:overworld".to_string()),
+        home: pos,
+        min_x,
+        max_x: min_x + 49,
+        min_z,
+        max_z: min_z + 49,
+        expires_at: expires,
+        members: Vec::new(),
+    };
+    file.next_id += 1;
+    let id = claim.id;
+    file.claims.push(claim);
+    if let Err(error) = save(&mut state, host) {
+        tell(player, host, error);
+        return;
+    }
+    tell(player, host, format!("已圈地 #{id}：50×50，有效期 30 天。"));
+}
+
+fn add_member(
+    state: &Mutex<ClaimState>,
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+    args: &[&str],
+) {
+    if args.len() != 1 {
+        tell(player, host, "用法：/claim add <玩家>");
+        return;
+    }
+    let name = player.name(host).unwrap_or_default();
+    let target = args[0];
+    let mut state = lock(state);
+    ensure(&mut state, host);
+    let Some(file) = state.file.as_mut() else {
+        return;
+    };
+    let Some(claim) = file
+        .claims
+        .iter_mut()
+        .find(|claim| claim.is_owner(&name) && claim.expires_at > now())
+    else {
+        tell(player, host, "你还没有有效领地，请先 /claim 圈地。");
+        return;
+    };
+    if claim.owner_name.eq_ignore_ascii_case(target) {
+        tell(player, host, "不能把自己添加为同伙。");
+        return;
+    }
+    if !claim
+        .members
+        .iter()
+        .any(|member| member.eq_ignore_ascii_case(target))
+    {
+        claim.members.push(normalize(target));
+    }
+    if let Err(error) = save(&mut state, host) {
+        tell(player, host, error);
+        return;
+    }
+    tell(player, host, format!("已添加同伙 {target}。"));
+}
+
+fn remove_member(
+    state: &Mutex<ClaimState>,
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+    args: &[&str],
+) {
+    if args.len() != 1 {
+        tell(player, host, "用法：/claim remove <玩家>");
+        return;
+    }
+    let name = player.name(host).unwrap_or_default();
+    let target = args[0];
+    let mut state = lock(state);
+    ensure(&mut state, host);
+    let Some(file) = state.file.as_mut() else {
+        return;
+    };
+    let Some(claim) = file
+        .claims
+        .iter_mut()
+        .find(|claim| claim.is_owner(&name) && claim.expires_at > now())
+    else {
+        tell(player, host, "你还没有有效领地。");
+        return;
+    };
+    let before = claim.members.len();
+    claim
+        .members
+        .retain(|member| !member.eq_ignore_ascii_case(target));
+    if claim.members.len() == before {
+        tell(player, host, format!("{target} 不是领地同伙。"));
+        return;
+    }
+    if let Err(error) = save(&mut state, host) {
+        tell(player, host, error);
+        return;
+    }
+    tell(player, host, format!("已移除同伙 {target}。"));
+}
+
+fn home(state: &Mutex<ClaimState>, host: &mut dyn ServerHost, player: PlayerRef) {
+    let name = player.name(host).unwrap_or_default();
+    let mut state = lock(state);
+    ensure(&mut state, host);
+    let claim = state
+        .file
+        .as_ref()
+        .and_then(|file| {
+            file.claims
+                .iter()
+                .find(|claim| claim.is_owner(&name) && claim.expires_at > now())
+        })
+        .cloned();
+    drop(state);
+    match claim {
+        Some(claim) => {
+            if teleport_home(&claim, host, player) {
+                tell(player, host, "已传送到你的领地中心。");
+            } else {
+                tell(player, host, "领地传送失败；该维度或位置当前不可用。");
+            }
+        }
+        None => tell(player, host, "你还没有有效领地，请先 /claim 圈地。"),
+    }
+}
+
+fn info(state: &Mutex<ClaimState>, host: &mut dyn ServerHost, player: PlayerRef) {
+    let name = player.name(host).unwrap_or_default();
+    let mut state = lock(state);
+    ensure(&mut state, host);
+    let claim = state.file.as_ref().and_then(|file| {
+        file.claims
+            .iter()
+            .find(|claim| claim.is_owner(&name) && claim.expires_at > now())
+    });
+    match claim {
+        Some(claim) => {
+            let days = claim.expires_at.saturating_sub(now()) / 86_400;
+            tell(
+                player,
+                host,
+                format!(
+                    "领地 #{}：X {}..{} Z {}..{}，剩余约 {} 天，同伙：{}",
+                    claim.id,
+                    claim.min_x,
+                    claim.max_x,
+                    claim.min_z,
+                    claim.max_z,
+                    days,
+                    if claim.members.is_empty() {
+                        "无".to_string()
+                    } else {
+                        claim.members.join("、")
+                    }
+                ),
+            );
+        }
+        None => tell(player, host, "你还没有有效领地。"),
+    }
+}
+
+fn delete(state: &Mutex<ClaimState>, host: &mut dyn ServerHost, player: PlayerRef) {
+    let name = player.name(host).unwrap_or_default();
+    let mut state = lock(state);
+    ensure(&mut state, host);
+    let Some(file) = state.file.as_mut() else {
+        return;
+    };
+    let before = file.claims.len();
+    file.claims
+        .retain(|claim| !(claim.is_owner(&name) && claim.expires_at > now()));
+    if file.claims.len() == before {
+        tell(player, host, "你还没有有效领地。");
+        return;
+    }
+    if let Err(error) = save(&mut state, host) {
+        tell(player, host, error);
+        return;
+    }
+    tell(player, host, "领地已删除。");
+}
+
+pub fn register_commands(event: &mut mod_api::RegisterCommandsEvent<'_>) {
+    event.commands.push(Command::new("claim"));
+}
+
+pub fn registered_player_command(
+    state: &Mutex<ClaimState>,
+    auth: &Mutex<AuthState>,
+    host: &mut dyn ServerHost,
+    event: &mut RegisteredPlayerCommandEvent<'_>,
+) -> Flow {
+    let parts: Vec<&str> = event
+        .raw
+        .trim_start_matches('/')
+        .split_whitespace()
+        .collect();
+    if parts.first().copied() != Some("claim") {
+        return Flow::Continue;
+    }
+    event.cancelled = true;
+    let player = event.player;
+    if !auth::is_authenticated(auth, player.uuid()) {
+        tell(player, host, "请先登录后再管理领地。");
+        return Flow::Cancel;
+    }
+    match parts.get(1).copied() {
+        None => create_or_renew(state, host, player),
+        Some("add") => add_member(state, host, player, &parts[2..]),
+        Some("remove") => remove_member(state, host, player, &parts[2..]),
+        Some("home") | Some("tp") => home(state, host, player),
+        Some("info") => info(state, host, player),
+        Some("delete") | Some("del") => delete(state, host, player),
+        _ => tell(
+            player,
+            host,
+            "用法：/claim | /claim add <玩家> | /claim remove <玩家> | /claim home | /claim info | /claim delete",
+        ),
+    }
+    Flow::Cancel
+}
+
+pub fn menu_claim_home(state: &Mutex<ClaimState>, host: &mut dyn ServerHost, player: PlayerRef) {
+    home(state, host, player);
+}
+
+pub fn menu_claim_create(state: &Mutex<ClaimState>, host: &mut dyn ServerHost, player: PlayerRef) {
+    create_or_renew(state, host, player);
+}
+
+fn can_edit(
+    state: &Mutex<ClaimState>,
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+    x: i32,
+    z: i32,
+) -> bool {
+    let name = player.name(host).unwrap_or_default();
+    let dimension = player
+        .dimension(host)
+        .map(|value| value.to_string())
+        .unwrap_or_default();
+    let mut state = lock(state);
+    ensure(&mut state, host);
+    let Some(file) = state.file.as_ref() else {
+        return true;
+    };
+    let Some(claim) = current_claim(file, f64::from(x), f64::from(z)) else {
+        return true;
+    };
+    if claim.dimension != dimension {
+        return true;
+    }
+    if claim.is_owner(&name) || claim.is_member(&name) {
+        return true;
+    }
+    player
+        .permission_level(host)
+        .is_some_and(|level| level >= 2)
+}
+
+pub fn break_block(
+    state: &Mutex<ClaimState>,
+    host: &mut dyn ServerHost,
+    event: &mut BreakBlockEvent<'_>,
+) -> Flow {
+    let Some(player) = host.players().acting_player() else {
+        return Flow::Continue;
+    };
+    if can_edit(state, host, player, event.pos[0], event.pos[2]) {
+        return Flow::Continue;
+    }
+    event.cancelled = true;
+    Flow::Cancel
+}
+
+pub fn entity_place(
+    state: &Mutex<ClaimState>,
+    host: &mut dyn ServerHost,
+    event: &mut EntityPlaceEvent,
+) -> Flow {
+    let Some(player) = host.players().acting_player() else {
+        return Flow::Continue;
+    };
+    if can_edit(state, host, player, event.pos.x, event.pos.z) {
+        return Flow::Continue;
+    }
+    event.cancelled = true;
+    Flow::Cancel
+}
+
+pub fn server_tick(
+    state: &Mutex<ClaimState>,
+    host: &mut dyn ServerHost,
+    event: &mut ServerTickEvent<'_>,
+) {
+    if !matches!(event.phase, ServerTickPhase::ServerTickEnd { .. }) {
+        return;
+    }
+    let players = host.players().server_players();
+    for player in players {
+        let Some(pos) = position(player, host) else {
+            continue;
+        };
+        let claim_info = {
+            let mut state = lock(state);
+            ensure(&mut state, host);
+            let file = state.file.as_ref();
+            let claim = file
+                .and_then(|file| current_claim(file, pos[0], pos[2]))
+                .cloned();
+            let previous = state.last_claim.get(&player.uuid()).copied();
+            if let Some(claim) = &claim {
+                if previous != Some(claim.id) {
+                    state.last_claim.insert(player.uuid(), claim.id);
+                }
+            } else if previous.is_some() {
+                state.last_claim.remove(&player.uuid());
+            }
+            let changed = claim
+                .as_ref()
+                .map(|claim| previous != Some(claim.id))
+                .unwrap_or(false);
+            claim.map(|claim| (claim, changed))
+        };
+        if let Some((claim, true)) = claim_info {
+            let name = player.name(host).unwrap_or_default();
+            let message = if claim.is_owner(&name) || claim.is_member(&name) {
+                format!("你的领地 #{} · 同伙 {} 人", claim.id, claim.members.len())
+            } else {
+                format!("进入 {} 的领地 · 请勿破坏", claim.owner_name)
+            };
+            if let Err(error) = player.action_bar(host, Text::literal(message)) {
+                log::warn!("claims: action bar failed: {error}");
+            }
+        }
+    }
+}

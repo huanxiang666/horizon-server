@@ -664,6 +664,10 @@ pub(crate) fn menu_rtp(
     handle_rtp(state, host, player);
 }
 
+pub(crate) fn menu_fly(host: &mut dyn ServerHost, player: PlayerRef) {
+    handle_fly(host, player);
+}
+
 pub(crate) fn menu_spawn(host: &mut dyn ServerHost, player: PlayerRef) {
     handle_spawn(host, player);
 }
