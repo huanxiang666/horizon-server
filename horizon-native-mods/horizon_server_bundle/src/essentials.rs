@@ -10,12 +10,14 @@ use mod_api::{
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const HOMES_FILE: &str = "homes.json";
 const HOME_LIMIT: usize = 7;
 const HOME_NAME_MAX: usize = 16;
 const TPA_TTL: Duration = Duration::from_secs(60);
+const RTP_COOLDOWN: Duration = Duration::from_secs(60);
+const RTP_RANGE: i64 = 3000;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Home {
@@ -59,6 +61,7 @@ pub struct EssentialsState {
     homes: Option<HomesFile>,
     load_error: Option<String>,
     tpa: Vec<TpaRequest>,
+    rtp_until: BTreeMap<u128, Instant>,
 }
 
 impl Default for EssentialsState {
@@ -67,6 +70,7 @@ impl Default for EssentialsState {
             homes: None,
             load_error: None,
             tpa: Vec::new(),
+            rtp_until: BTreeMap::new(),
         }
     }
 }
@@ -171,6 +175,7 @@ pub fn register_commands(event: &mut mod_api::RegisterCommandsEvent<'_>) {
         Command::op("eco start <amount:integer>", 2),
         Command::op("servername <name:text>", 2),
         Command::new("ip [player:player]"),
+        Command::new("rtp"),
     ]);
 }
 
@@ -203,6 +208,7 @@ fn is_essentials_command(root: &str) -> bool {
             | "eco"
             | "servername"
             | "ip"
+            | "rtp"
     )
 }
 
@@ -245,9 +251,57 @@ pub fn registered_player_command(
         "eco" => handle_eco(economy_state, host, event.player, &args, permission),
         "servername" => handle_servername(scoreboard_state, host, event.player, &args, permission),
         "ip" => handle_ip(auth, host, event.player, &args, permission),
+        "rtp" => handle_rtp(state, host, event.player),
         _ => {}
     }
     Flow::Cancel
+}
+
+fn handle_rtp(state: &Mutex<EssentialsState>, host: &mut dyn ServerHost, player: PlayerRef) {
+    let now = Instant::now();
+    {
+        let mut state = lock(state);
+        if let Some(until) = state.rtp_until.get(&player.uuid()) {
+            if *until > now {
+                let remaining = until.duration_since(now).as_secs() + 1;
+                drop(state);
+                send(player, host, format!("RTP 冷却中，还需 {remaining} 秒。"));
+                return;
+            }
+        }
+        state.rtp_until.insert(player.uuid(), now + RTP_COOLDOWN);
+    }
+    let dimension = player
+        .dimension(host)
+        .map(|value| value.to_string())
+        .unwrap_or_else(|| "minecraft:overworld".to_string());
+    let mut seed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|value| value.as_nanos() as u64)
+        .unwrap_or(0)
+        ^ player.uuid() as u64;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let x = (next() % (2 * RTP_RANGE as u64 + 1)) as f64 - RTP_RANGE as f64 + 0.5;
+    let z = (next() % (2 * RTP_RANGE as u64 + 1)) as f64 - RTP_RANGE as f64 + 0.5;
+    let yaw = (next() % 360) as f32;
+    let ok = player
+        .entity()
+        .teleport_to_level(host, &dimension, [x, 120.0, z], Some([yaw, 0.0]));
+    if ok {
+        send(
+            player,
+            host,
+            format!("已随机传送到 ({x:.0}, 120, {z:.0})，RTP 冷却 60 秒。"),
+        );
+    } else {
+        lock(state).rtp_until.remove(&player.uuid());
+        send(player, host, "随机传送失败，请稍后再试。");
+    }
 }
 
 fn handle_tpa(
@@ -596,6 +650,14 @@ fn teleport_world_spawn(host: &mut dyn ServerHost, player: PlayerRef) -> bool {
         pos,
         Some([data.yaw, data.pitch]),
     )
+}
+
+pub(crate) fn menu_rtp(
+    state: &Mutex<EssentialsState>,
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+) {
+    handle_rtp(state, host, player);
 }
 
 pub(crate) fn menu_spawn(host: &mut dyn ServerHost, player: PlayerRef) {
