@@ -252,9 +252,7 @@ fn verify_password(password: &str, encoded: &str, username: &str) -> bool {
 }
 
 fn catseed_legacy_hash(username: &str, password: &str) -> String {
-    let material = format!(
-        "ÜÄaeut//&/=I {password}7421€547{username}__+IÄIH§%NK {password}"
-    );
+    let material = format!("ÜÄaeut//&/=I {password}7421€547{username}__+IÄIH§%NK {password}");
     let digest = Sha512::digest(material.as_bytes());
     let mut hex = String::with_capacity(128);
     for byte in digest {
@@ -461,7 +459,10 @@ fn issue_captcha(
     let map_name = Text::literal("验证码地图");
     let map_lore = [Text::literal("直接输入地图上的 2 位字符")];
     if let Err(error) = stack.set_display(host, Some(&map_name), &map_lore) {
-        log::warn!("auth: could not name captcha map for {}: {error:?}", player.uuid());
+        log::warn!(
+            "auth: could not name captcha map for {}: {error:?}",
+            player.uuid()
+        );
     }
     let session = state
         .sessions
@@ -1473,7 +1474,11 @@ mod tests {
     #[test]
     fn password_hash_round_trips() {
         let hash = hash_password("correct horse battery staple").unwrap();
-        assert!(verify_password("correct horse battery staple", &hash, "tester"));
+        assert!(verify_password(
+            "correct horse battery staple",
+            &hash,
+            "tester"
+        ));
         assert!(!verify_password("wrong password", &hash, "tester"));
     }
 

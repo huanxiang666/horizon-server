@@ -5,16 +5,19 @@ mod auth;
 mod economy;
 mod essentials;
 mod floodgate;
+mod menu;
+mod protection;
 mod real_ip;
 mod scoreboard;
 
 use mod_api::__private::native::BuiltMod;
 use mod_api::{
-    AttackEntityEvent, BreakBlockEvent, EntityInteractEvent, Flow, Hooks, HostSide,
-    InteractionResult, LeftClickBlockEvent, PlayerCommandEvent, PlayerHandshakeEvent,
-    PlayerLeavingEvent, PlayerLoggedInEvent, PlayerLoggedOutEvent, PlayerMoveEvent,
-    PlayerSwitchHotbarSlotPreEvent, RegisterCommandsEvent, RegisteredPlayerCommandEvent,
-    RightClickBlockEvent, ServerChatEvent, ServerHost, ServerTickEvent, Side, UseItemOnBlockEvent,
+    AttackEntityEvent, BreakBlockEvent, EntityInteractEvent, EntityPlaceEvent, Flow, Hooks,
+    HostSide, InteractionResult, LeftClickBlockEvent, MenuClickedEvent, MenuClosedEvent,
+    PlayerCommandEvent, PlayerHandshakeEvent, PlayerLeavingEvent, PlayerLoggedInEvent,
+    PlayerLoggedOutEvent, PlayerMoveEvent, PlayerSwitchHotbarSlotPreEvent, RegisterCommandsEvent,
+    RegisteredPlayerCommandEvent, RightClickBlockEvent, ServerChatEvent, ServerHost,
+    ServerTickEvent, Side, UseItemOnBlockEvent,
 };
 use std::sync::Mutex;
 
@@ -32,6 +35,7 @@ pub struct ServerBundle {
     essentials: Mutex<essentials::EssentialsState>,
     economy: Mutex<economy::EconomyState>,
     floodgate: Mutex<floodgate::FloodgateState>,
+    menu: Mutex<menu::MenuState>,
     scoreboard: Mutex<scoreboard::ScoreboardState>,
 }
 
@@ -89,6 +93,7 @@ impl Hooks for ServerBundle {
 
     fn register_commands(&self, _host: &mut dyn ServerHost, event: &mut RegisterCommandsEvent<'_>) {
         auth::register_commands(event);
+        menu::register_commands(event);
         essentials::register_commands(event);
     }
 
@@ -98,6 +103,10 @@ impl Hooks for ServerBundle {
         event: &mut RegisteredPlayerCommandEvent<'_>,
     ) -> Flow {
         let flow = auth::registered_player_command(&self.auth, host, event);
+        if matches!(flow, Flow::Cancel) {
+            return flow;
+        }
+        let flow = menu::registered_player_command(&self.menu, &self.auth, host, event);
         if matches!(flow, Flow::Cancel) {
             return flow;
         }
@@ -112,7 +121,16 @@ impl Hooks for ServerBundle {
     }
 
     fn break_block(&self, host: &mut dyn ServerHost, event: &mut BreakBlockEvent<'_>) -> Flow {
-        auth::break_block(&self.auth, host, event)
+        let flow = auth::break_block(&self.auth, host, event);
+        if matches!(flow, Flow::Cancel) {
+            return flow;
+        }
+        protection::break_block(host, event)
+    }
+
+    fn entity_place(&self, host: &mut dyn ServerHost, event: &mut EntityPlaceEvent) -> Flow {
+        let flow = protection::entity_place(host, event);
+        flow
     }
 
     fn attack_entity(&self, host: &mut dyn ServerHost, event: &mut AttackEntityEvent<'_>) -> Flow {
@@ -137,6 +155,21 @@ impl Hooks for ServerBundle {
         event: &mut EntityInteractEvent<'_>,
     ) -> Option<InteractionResult> {
         auth::entity_interact(&self.auth, host, event)
+    }
+
+    fn menu_clicked(&self, host: &mut dyn ServerHost, event: &mut MenuClickedEvent) {
+        menu::menu_clicked(
+            &self.menu,
+            &self.auth,
+            &self.economy,
+            &self.essentials,
+            host,
+            event,
+        );
+    }
+
+    fn menu_closed(&self, _host: &mut dyn ServerHost, event: &mut MenuClosedEvent) {
+        menu::menu_closed(&self.menu, event);
     }
 
     fn player_switch_hotbar_slot_pre(
