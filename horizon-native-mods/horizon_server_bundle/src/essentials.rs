@@ -168,6 +168,7 @@ pub fn register_commands(event: &mut mod_api::RegisterCommandsEvent<'_>) {
         Command::new("baltop"),
         Command::new("pay <player:player> <amount:integer>"),
         Command::op("eco <action:word> <player:word> <amount:integer>", 2),
+        Command::op("eco start <amount:integer>", 2),
         Command::op("servername <name:text>", 2),
         Command::new("ip [player:player]"),
     ]);
