@@ -5,8 +5,8 @@ use argon2::{
     password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
 };
 use mod_api::{
-    AttackEntityEvent, BreakBlockEvent, Command, Component, ConfigFileError, ConfigPath,
-    EntityInteractEvent, Flow, HostSide, Identifier, InteractionResult, ItemStack,
+    AttackEntityEvent, BreakBlockEvent, BroadcastMessageEvent, Command, Component, ConfigFileError,
+    ConfigPath, EntityInteractEvent, Flow, HostSide, Identifier, InteractionResult, ItemStack,
     LeftClickBlockEvent, PlayerAbilities, PlayerCommandEvent, PlayerLeavingEvent,
     PlayerLoggedInEvent, PlayerLoggedOutEvent, PlayerMoveEvent, PlayerRef,
     PlayerSwitchHotbarSlotPreEvent, RegisteredPlayerCommandEvent, RightClickBlockEvent,
@@ -100,6 +100,7 @@ struct Session {
     captcha_failures: u8,
     password_failures: u8,
     real_ip: String,
+    username: String,
 }
 
 #[derive(Debug)]
@@ -683,11 +684,13 @@ pub fn player_logged_in(
                     captcha_failures: 0,
                     password_failures: 0,
                     real_ip,
+                    username: event.name.to_string(),
                 },
             );
             drop(state);
             grant_flight(host, player, None);
             crate::menu::give_clock(host, player);
+            announce_join(host, player);
             send(player, host, "Floodgate 身份验证通过，欢迎进入服务器。");
             return;
         }
@@ -741,6 +744,7 @@ pub fn player_logged_in(
                 captcha_failures: 0,
                 password_failures: 0,
                 real_ip,
+                username: event.name.to_string(),
             },
         );
         drop(state);
@@ -803,6 +807,7 @@ pub fn player_logged_in(
             captcha_failures: 0,
             password_failures: 0,
             real_ip,
+            username: event.name.to_string(),
         },
     );
     let load_error = state.load_error.clone();
@@ -947,6 +952,39 @@ fn is_captcha_phase(auth: &Mutex<AuthState>, uuid: u128) -> bool {
         .sessions
         .get(&uuid)
         .is_some_and(|session| matches!(session.phase, Phase::CaptchaPending { .. }))
+}
+
+fn announce_join(host: &mut dyn ServerHost, player: PlayerRef) {
+    if let Some(name) = player.name(host) {
+        if let Err(error) = host
+            .messages()
+            .broadcast(Text::literal(format!("{name} joined the game")))
+        {
+            log::warn!("auth: join broadcast failed: {error}");
+        }
+    }
+}
+
+/// Hide join/leave lines until the player has passed captcha and login.
+pub fn broadcast_message(auth: &Mutex<AuthState>, event: &mut BroadcastMessageEvent<'_>) -> Flow {
+    let line = event.line.plain();
+    let name = line
+        .strip_suffix(" joined the game")
+        .or_else(|| line.strip_suffix(" left the game"));
+    let Some(name) = name else {
+        return Flow::Continue;
+    };
+    let name = name.rsplit("System chat: ").next().unwrap_or(name);
+    let hidden = lock(auth).sessions.values().any(|session| {
+        !matches!(session.phase, Phase::Authenticated)
+            && session.username.eq_ignore_ascii_case(name)
+    });
+    if hidden {
+        event.cancelled = true;
+        Flow::Cancel
+    } else {
+        Flow::Continue
+    }
 }
 
 pub fn server_chat(
@@ -1137,6 +1175,7 @@ fn handle_login(
     restore_inventory(host, player, saved_inventory, saved_slot, saved_selected);
     grant_flight(host, player, saved_abilities);
     crate::menu::give_clock(host, player);
+    announce_join(host, player);
     send(player, host, "登录成功，欢迎回来。");
 }
 
@@ -1268,6 +1307,7 @@ fn handle_register(
     restore_inventory(host, player, saved_inventory, saved_slot, saved_selected);
     grant_flight(host, player, saved_abilities);
     crate::menu::give_clock(host, player);
+    announce_join(host, player);
     send(
         player,
         host,
