@@ -598,6 +598,26 @@ fn teleport_world_spawn(host: &mut dyn ServerHost, player: PlayerRef) -> bool {
     )
 }
 
+pub(crate) fn menu_spawn(host: &mut dyn ServerHost, player: PlayerRef) {
+    handle_spawn(host, player);
+}
+
+pub(crate) fn menu_home(
+    state: &Mutex<EssentialsState>,
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+) {
+    handle_home(state, host, player, &[]);
+}
+
+pub(crate) fn menu_money(
+    economy_state: &Mutex<EconomyState>,
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+) {
+    handle_money(economy_state, host, player, &[]);
+}
+
 fn handle_spawn(host: &mut dyn ServerHost, player: PlayerRef) {
     if teleport_world_spawn(host, player) {
         send(player, host, "已传送到世界出生点。");
