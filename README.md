@@ -10,11 +10,13 @@
 | 原生 Rust 服务端 | 基于 Horizon 引擎，Minecraft Java 26.3（协议 777），默认低内存配置 |
 | 统一 Java 跨版本入口 | ViaProxy 监听 `25565`，支持 Java 1.7.2～26.4；Horizon 后端只监听内部 `127.0.0.1:25566` |
 | 基岩版接入 | Geyser 2.12.2-b1338 使用 NetherNet，监听 `19132`（TCP/UDP），后端连接同一 Horizon 世界 |
-| Java 本地认证 | `/register`、`/login`、`/captcha`，60 秒登录时限，未认证玩家不能移动、聊天、执行普通命令、破坏/交互或切换快捷栏 |
+| Java 本地认证 | `/reg`/`/r`、`/login`/`/l`、`/captcha`，60 秒登录时限；验证码先于密码，支持直接在聊天栏输入 |
 | 安全密码存储 | Argon2id 哈希，每账户独立随机盐；账号数据原子写入世界数据目录 |
-| 地图验证码 | 注册时发送 128×128 地图验证码；连续错误 5 次自动更换地图；距上次成功验证码满 24 小时再次要求地图验证 |
+| 地图验证码 | 2 位字母/数字、干扰线+噪点；连续错误 5 次换图；同一真实 IP 每个自然日只需一次，换 IP 重新验证 |
 | Floodgate 免验证 | 验证 Geyser 的 AES-128-GCM 加密身份段；只有 GCM 校验通过且用户名、来源地址匹配的 Bedrock 会话才免本地密码/验证码，失败关闭 |
-| 基础玩法命令 | `/tpa`、`/tpahere`、`/tpaccept`、`/tpdeny`、`/sethome`、`/home`、`/delhome`、`/homes` |
+| 未认证保护 | 未登录先传回出生点、锁定无敌、暂存背包与飞行能力；登录成功后恢复并默认获得飞行权限 |
+| 基础玩法命令 | `/tpa`、`/tpahere`、`/tpaccept`、`/tpdeny`、`/sethome`、`/home`、`/delhome`、`/homes`、`/spawn`、`/setspawn`、`/heal`、`/feed`、`/fly`、`/gm` |
+| 经济与计分板 | `/money`、`/pay`、`/baltop`、管理员 `/eco`；右侧计分板显示服务器名、延迟 ms、内存、TPS、金币；`/servername` 可改名称 |
 | 低配默认档 | 10 人、视距 6、模拟距离 4、`low_memory=true`，两个 Java 网关各 384 MB 堆上限 |
 | 离线/可复现发行 | 提供便携 JDK、游戏资源、网关 JAR、离线部署脚本与端口/配置说明；GitHub Actions 构建 Windows/Linux 服务端包 |
 | 新手友好文档 | 中文开服说明、端口表、代理架构、认证命令和离线部署步骤 |
@@ -43,18 +45,18 @@ Bedrock 26.40～26.70 ──► Geyser 2.12.2 :19132（TCP/UDP）
 首次进入 Java 服务器后，在 60 秒内完成：
 
 ```text
-/register <密码> <确认密码>
-/captcha <地图中的字符>
+# 先查看 2 位地图验证码，直接在聊天栏输入（也可 /captcha <字符>）
+/reg <密码> 或 /r <密码>    # 可再带一次确认密码
 ```
 
 已注册玩家重新进入：
 
 ```text
-/login <密码>
-/captcha <地图中的字符>     # 仅当距上次成功验证码满 24 小时
+# 同一真实 IP 当天已通过验证码时跳过地图
+/login <密码> 或 /l <密码>
 ```
 
-密码长度 8～64 个字符。基岩玩家使用通过 Xbox 登录校验的 Geyser 入口；Floodgate 身份校验成功后自动通过认证。
+同一真实 IP 每个自然日只需一次验证码，换 IP 后重新验证。注册成功消息会回显本次密码，并提示下次使用 `/login` 或 `/l`。密码长度 8～64 个字符。基岩玩家通过 Floodgate 身份校验后自动认证并默认飞行。
 
 基础命令：
 
@@ -67,6 +69,18 @@ Bedrock 26.40～26.70 ──► Geyser 2.12.2 :19132（TCP/UDP）
 /home [名称]                传送回家
 /delhome [名称]             删除家
 /homes                      列出家
+/money                      查看金币
+/pay <玩家> <金额>          转账
+/baltop                     金币排行榜
+/spawn                      回世界出生点
+/heal /feed /fly            治疗、饱食、开关飞行
+# 管理员（权限等级 2+）
+/setspawn                   设置世界出生点
+/gm <survival|creative|adventure|spectator>
+/eco set|add|take <玩家> <金额>
+/eco start <金额>           设置新玩家初始金币
+/servername <名称>          修改右侧计分板服务器名称
+/ip [玩家]                  查看真实 IP（非本人需要权限 2）
 ```
 
 ## 运行与部署
