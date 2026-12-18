@@ -429,10 +429,12 @@ fn issue_captcha(
     getrandom::fill(&mut noise).map_err(|error| format!("生成噪声失败: {error}"))?;
     let colors = draw_captcha(&code, &noise);
     let map_id = state.allocate_map_id();
-    if !player.send_map(host, map_id, &colors) {
-        return Err("发送验证码地图失败".to_string());
+    let mut stack = map_stack(host, map_id)?;
+    let map_name = Text::literal("验证码地图");
+    let map_lore = [Text::literal("直接输入地图上的 2 位字符")];
+    if let Err(error) = stack.set_display(host, Some(&map_name), &map_lore) {
+        log::warn!("auth: could not name captcha map for {}: {error:?}", player.uuid());
     }
-    let stack = map_stack(host, map_id)?;
     let session = state
         .sessions
         .get(&uuid)
@@ -454,6 +456,10 @@ fn issue_captcha(
         .map_err(|error| format!("发放验证码地图物品失败: {error:?}"))?;
     if !player.set_selected_slot(host, MAP_SLOT as usize) {
         log::warn!("auth: could not select map slot for {}", player.uuid());
+    }
+    if !player.send_map(host, map_id, &colors) {
+        let _ = player.set_inventory_slot(host, MAP_SLOT, None);
+        return Err("发送验证码地图失败".to_string());
     }
     if let Some(session) = state.sessions.get_mut(&uuid) {
         session.map_id = Some(map_id);
@@ -750,6 +756,10 @@ pub fn player_logged_in(
                         "请查看地图上的 2 位验证码，直接在聊天栏输入字符（无需点开地图；也可 /captcha <字符>），{after}。"
                     ),
                 );
+                let _ = player.title_times(host, 10, 60, 10);
+                let _ = player.title(host, Text::literal("验证码在手中的地图"));
+                let _ = player.subtitle(host, Text::literal("按 9 选中地图，或直接输入 2 位字符"));
+                let _ = player.action_bar(host, Text::literal("看第 9 格地图 · 缺图时可重连"));
             }
         }
         Phase::RegisterPending => {
@@ -862,12 +872,12 @@ pub fn player_move(
     _host: &mut dyn ServerHost,
     event: &mut PlayerMoveEvent,
 ) -> Flow {
-    if !is_authenticated(auth, event.player) {
-        event.cancelled = true;
-        Flow::Cancel
-    } else {
-        Flow::Continue
+    if is_authenticated(auth, event.player) {
+        return Flow::Continue;
     }
+    // Freeze position but let the client turn its head, so the held captcha map stays readable.
+    event.to = event.from;
+    Flow::Continue
 }
 
 fn is_captcha_phase(auth: &Mutex<AuthState>, uuid: u128) -> bool {
@@ -1393,11 +1403,9 @@ pub fn player_switch_hotbar_slot_pre(
     event: &mut PlayerSwitchHotbarSlotPreEvent,
 ) -> Flow {
     if is_authenticated(auth, event.player) {
-        Flow::Continue
-    } else {
-        event.cancelled = true;
-        Flow::Cancel
+        return Flow::Continue;
     }
+    Flow::Continue
 }
 
 pub fn real_ip_of(auth: &Mutex<AuthState>, player: u128) -> Option<String> {

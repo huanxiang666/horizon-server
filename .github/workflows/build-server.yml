@@ -22,6 +22,9 @@ jobs:
     env:
       CARGO_INCREMENTAL: '0'
       HORIZON_VERSION: 'dev-build'
+      # This is a short-lived test build; skip thin-LTO to cut the Linux build from ~55 min to a usable window.
+      CARGO_PROFILE_RELEASE_LTO: 'false'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
     steps:
       - name: Checkout
         uses: actions/checkout@v4
