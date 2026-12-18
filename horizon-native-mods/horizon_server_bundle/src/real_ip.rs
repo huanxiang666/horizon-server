@@ -45,9 +45,18 @@ fn address_without_port(value: &str) -> Option<String> {
 /// `gateways/viaproxy/run.log`. Returns the fallback when the line is absent
 /// or the log is not readable.
 pub fn viaproxy_ip(player_name: &str, fallback: &str) -> String {
-    let Ok(text) = std::fs::read_to_string("gateways/viaproxy/run.log") else {
-        return fallback.to_string();
-    };
+    for path in ["gateways/viaproxy/run.log", "viaproxy/run.log"] {
+        let Ok(text) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        if let Some(ip) = find_auth_ip(&text, player_name) {
+            return ip;
+        }
+    }
+    fallback.to_string()
+}
+
+fn find_auth_ip(text: &str, player_name: &str) -> Option<String> {
     for line in text.lines().rev() {
         let line = strip_ansi(line);
         let Some(marker) = line.find("[AUTH] (") else {
@@ -63,11 +72,11 @@ pub fn viaproxy_ip(player_name: &str, fallback: &str) -> String {
         };
         if name.trim().eq_ignore_ascii_case(player_name) {
             if let Some(ip) = address_without_port(address) {
-                return ip;
+                return Some(ip);
             }
         }
     }
-    fallback.to_string()
+    None
 }
 
 #[cfg(test)]
