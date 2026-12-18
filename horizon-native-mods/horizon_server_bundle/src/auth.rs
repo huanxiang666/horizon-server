@@ -873,6 +873,18 @@ pub fn player_leaving(
     host: &mut dyn ServerHost,
     event: &mut PlayerLeavingEvent<'_>,
 ) {
+    let authenticated = lock(auth)
+        .sessions
+        .get(&event.player)
+        .is_some_and(|session| matches!(session.phase, Phase::Authenticated));
+    if authenticated {
+        if let Err(error) = host
+            .messages()
+            .broadcast(Text::literal(format!("{} left the game", event.name)))
+        {
+            log::warn!("auth: leave broadcast failed: {error}");
+        }
+    }
     let (saved_inventory, saved_slot, saved_selected, saved_abilities) = {
         let mut state = lock(auth);
         let Some(session) = state.sessions.get_mut(&event.player) else {

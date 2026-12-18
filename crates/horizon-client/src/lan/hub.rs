@@ -2634,25 +2634,8 @@ impl Hub {
         // a native mod hides it from). A held player is not announced, and
         // not placed.
         if !held {
-            let joined = C::SystemChat(play::SystemChat {
-                content: self.joined_line(uuid, &name),
-                overlay: false,
-            })
-            .encode();
-            for g in self
-                .guests
-                .iter()
-                .filter(|g| g.placed && g.conn != conn && g.participates_online())
-            {
-                if self.sees_from(g, uuid) {
-                    g.sender.send(joined.clone());
-                }
-            }
-            for e in self.lan.shared.roster_others(|c| self.guest(c).is_some()) {
-                if self.sees(e.permission, uuid) {
-                    e.sender.send(joined.clone());
-                }
-            }
+            // The server mod announces the join only after the account passes
+            // captcha + login, so pre-auth players never spam the tab/chat.
             self.guests.update(i, |guest| guest.placed = true);
         }
         self.resend_teleport(i, None);
@@ -4016,37 +3999,11 @@ impl Hub {
             })
             .encode(),
         );
-        let left = C::SystemChat(play::SystemChat {
-            content: yellow_names(
-                "multiplayer.player.left",
-                vec![self.player_display_name(g.uuid, &g.name)],
-            ),
-            overlay: false,
-        })
-        .encode();
-        // Those who see the player as it leaves are told, as the hide or the node grant stands now,
-        // not as the last list sync left it; each viewer's record of it hidden goes either way.
-        let told: Vec<u32> = self
-            .guests
-            .iter()
-            .filter(|o| o.placed && self.sees_from(o, g.uuid))
-            .map(|o| o.conn)
-            .collect();
+        // The server mod broadcasts the leave line only for an authenticated
+        // session; the core must not leak pre-auth join/leave chatter.
         self.guests.update_all(|o| {
             o.tab_hidden.remove(&g.uuid);
-            if told.contains(&o.conn) && !g.quiet_leave {
-                o.sender.send(left.clone());
-            }
         });
-        // The players of the other hubs (other regions, the server's thread) read the line too: a player's leave
-        // is their own region's to handle.
-        if !g.quiet_leave {
-            for e in self.lan.shared.roster_others(|c| self.guest(c).is_some()) {
-                if self.sees(e.permission, g.uuid) {
-                    e.sender.send(left.clone());
-                }
-            }
-        }
         g
     }
 
