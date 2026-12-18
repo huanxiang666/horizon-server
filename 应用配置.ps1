@@ -82,6 +82,7 @@ $text = Set-TomlValue $text 'server' 'view_distance' ([string][int]$c.viewDistan
 $text = Set-TomlValue $text 'server' 'simulation_distance' ([string][int]$c.simulationDistance)
 $text = Set-TomlValue $text 'engine' 'low_memory' ($(if ($c.lowMemory) {'true'} else {'false'}))
 $text = Set-TomlValue $text 'backups' 'keep' ([string][int]$c.backupKeep)
+$text = Set-TomlValue $text 'properties' 'allow-flight' 'true'
 Set-Content $serverToml $text -Encoding UTF8 -NoNewline
 
 $geyserDir = Join-Path $Root 'geyser'
