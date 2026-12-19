@@ -24,7 +24,7 @@ fn lock(state: &Mutex<MenuState>) -> std::sync::MutexGuard<'_, MenuState> {
     state.lock().unwrap_or_else(|poison| poison.into_inner())
 }
 
-fn styled(value: &str, color: &str, bold: bool) -> Text {
+pub(crate) fn styled(value: &str, color: &str, bold: bool) -> Text {
     let mut style = TextStyle::default();
     style.color = Some(color.to_string());
     style.bold = Some(bold);
@@ -32,7 +32,7 @@ fn styled(value: &str, color: &str, bold: bool) -> Text {
     Text::literal(value).with_style(style)
 }
 
-fn item(
+pub(crate) fn item(
     host: &mut dyn ServerHost,
     id: &str,
     name: &str,
@@ -131,14 +131,14 @@ fn open_menu(
         "minecraft:chest",
         "箱子商店",
         "yellow",
-        &["QuickShop 迁移中", "原服有效商店数据将导入"],
+        &["看着自己领地内的箱子输入", "/shop create <每件价格>", "/shop list 查看编号"],
     );
     items[14] = item(
         host,
         "minecraft:nether_star",
         "花式玩法 GWork",
         "light_purple",
-        &["轮次 / 奖池 / 抽奖", "迁移中"],
+        &["本轮免费领取 / 四档付费抽奖", "点击打开奖池菜单"],
     );
     items[15] = item(
         host,
@@ -225,6 +225,27 @@ fn open_menu(
             "/claim add/remove 同伙",
         ],
     );
+    items[28] = item(
+        host,
+        "minecraft:player_head",
+        "邀请同伙",
+        "aqua",
+        &["列出在线玩家并点击添加", "同伙可破坏/放置"],
+    );
+    items[29] = item(
+        host,
+        "minecraft:barrier",
+        "移除同伙",
+        "red",
+        &["列出领地同伙并点击移除", "仅领地主人可用"],
+    );
+    items[30] = item(
+        host,
+        "minecraft:clock",
+        "续期领地",
+        "green",
+        &["领地有效期 +30 天", "无需回到领地现场"],
+    );
     let title = styled("花式生存 · 主菜单", "gold", true);
     match host.open_menu(player.uuid(), 6, title, items, MenuReplace::CloseFirst) {
         Ok(Some(window)) => {
@@ -247,6 +268,7 @@ fn click(
     essentials_state: &Mutex<EssentialsState>,
     vip_state: &Mutex<crate::vip::VipState>,
     claims_state: &Mutex<crate::claims::ClaimState>,
+    gwork_state: &Mutex<crate::gwork::GworkState>,
     host: &mut dyn ServerHost,
     event: &MenuClickedEvent,
 ) {
@@ -265,21 +287,14 @@ fn click(
             let _ = player.tell(
                 host,
                 styled(
-                    "箱子商店迁移中：原服 QuickShop 有效商店数据将导入。",
+                    "箱子商店：看着自己领地内的箱子输入 /shop create <每件价格>；/shop list 查看；右键别人商店的箱子购买。",
                     "yellow",
                     false,
                 ),
             );
         }
         14 => {
-            let _ = player.tell(
-                host,
-                styled(
-                    "GWork 迁移中：轮次、奖池、领取与抽奖将原生化。",
-                    "light_purple",
-                    false,
-                ),
-            );
+            crate::gwork::open_menu(gwork_state, host, player);
         }
         15 => essentials::menu_rtp(essentials_state, host, player),
         16 => {
@@ -357,6 +372,9 @@ fn click(
         23 => essentials::menu_fly(host, player),
         24 => crate::claims::menu_claim_home(claims_state, host, player),
         25 => crate::claims::menu_claim_create(claims_state, host, player),
+        28 => crate::claims::open_member_menu(claims_state, host, player, true),
+        29 => crate::claims::open_member_menu(claims_state, host, player, false),
+        30 => crate::claims::menu_claim_renew(claims_state, host, player),
         _ => {}
     }
     let _ = auth;
@@ -425,6 +443,7 @@ pub fn menu_clicked(
     essentials_state: &Mutex<EssentialsState>,
     vip_state: &Mutex<crate::vip::VipState>,
     claims_state: &Mutex<crate::claims::ClaimState>,
+    gwork_state: &Mutex<crate::gwork::GworkState>,
     host: &mut dyn ServerHost,
     event: &MenuClickedEvent,
 ) {
@@ -435,6 +454,7 @@ pub fn menu_clicked(
         essentials_state,
         vip_state,
         claims_state,
+        gwork_state,
         host,
         event,
     );
