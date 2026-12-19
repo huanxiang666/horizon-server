@@ -4,11 +4,12 @@
 
 use crate::auth::{self, AuthState};
 use mod_api::{
-    BreakBlockEvent, Command, ConfigFileError, ConfigPath, EntityPlaceEvent, Flow, PlayerRef,
-    RegisteredPlayerCommandEvent, ServerHost, ServerTickEvent, ServerTickPhase, Text,
+    BreakBlockEvent, Command, ConfigFileError, ConfigPath, EntityPlaceEvent, Flow,
+    MenuClickedEvent, MenuClosedEvent, MenuReplace, PlayerRef, RegisteredPlayerCommandEvent,
+    ServerHost, ServerTickEvent, ServerTickPhase, Text,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -61,11 +62,19 @@ struct ClaimsFile {
     next_id: u64,
 }
 
+#[derive(Clone, Debug)]
+struct MemberMenu {
+    window: i32,
+    add: bool,
+    names: Vec<String>,
+}
+
 #[derive(Debug, Default)]
 pub struct ClaimState {
     file: Option<ClaimsFile>,
     load_error: Option<String>,
     last_claim: BTreeMap<u128, u64>,
+    menus: HashMap<u128, MemberMenu>,
 }
 
 fn lock(state: &Mutex<ClaimState>) -> std::sync::MutexGuard<'_, ClaimState> {
@@ -221,6 +230,63 @@ fn create_or_renew(state: &Mutex<ClaimState>, host: &mut dyn ServerHost, player:
         return;
     }
     tell(player, host, format!("已圈地 #{id}：50×50，有效期 30 天。"));
+}
+
+fn add_member_name(
+    state: &Mutex<ClaimState>,
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+    target: &str,
+) -> Result<String, String> {
+    let name = player.name(host).unwrap_or_default();
+    let mut state = lock(state);
+    ensure(&mut state, host);
+    let Some(file) = state.file.as_mut() else {
+        return Err("领地数据未加载".to_string());
+    };
+    let Some(claim) = file
+        .claims
+        .iter_mut()
+        .find(|claim| claim.is_owner(&name) && claim.expires_at > now())
+    else {
+        return Err("你还没有有效领地，请先 /claim 圈地。".to_string());
+    };
+    if claim.owner_name.eq_ignore_ascii_case(target) {
+        return Err("不能把自己添加为同伙。".to_string());
+    }
+    if !claim.members.iter().any(|member| member.eq_ignore_ascii_case(target)) {
+        claim.members.push(normalize(target));
+    }
+    save(&mut state, host)?;
+    Ok(format!("已添加同伙 {target}。"))
+}
+
+fn remove_member_name(
+    state: &Mutex<ClaimState>,
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+    target: &str,
+) -> Result<String, String> {
+    let name = player.name(host).unwrap_or_default();
+    let mut state = lock(state);
+    ensure(&mut state, host);
+    let Some(file) = state.file.as_mut() else {
+        return Err("领地数据未加载".to_string());
+    };
+    let Some(claim) = file
+        .claims
+        .iter_mut()
+        .find(|claim| claim.is_owner(&name) && claim.expires_at > now())
+    else {
+        return Err("你还没有有效领地。".to_string());
+    };
+    let before = claim.members.len();
+    claim.members.retain(|member| !member.eq_ignore_ascii_case(target));
+    if claim.members.len() == before {
+        return Err(format!("{target} 不是领地同伙。"));
+    }
+    save(&mut state, host)?;
+    Ok(format!("已移除同伙 {target}。"))
 }
 
 fn add_member(
@@ -434,6 +500,144 @@ pub fn menu_claim_home(state: &Mutex<ClaimState>, host: &mut dyn ServerHost, pla
 
 pub fn menu_claim_create(state: &Mutex<ClaimState>, host: &mut dyn ServerHost, player: PlayerRef) {
     create_or_renew(state, host, player);
+}
+
+pub fn menu_claim_renew(state: &Mutex<ClaimState>, host: &mut dyn ServerHost, player: PlayerRef) {
+    let name = player.name(host).unwrap_or_default();
+    let mut state = lock(state);
+    ensure(&mut state, host);
+    let Some(file) = state.file.as_mut() else { return };
+    let Some(claim) = file
+        .claims
+        .iter_mut()
+        .find(|claim| claim.is_owner(&name) && claim.expires_at > now())
+    else {
+        tell(player, host, "你还没有有效领地；请到 |X| 或 |Z| ≥ 10000 处 /claim 圈地。");
+        return;
+    };
+    claim.expires_at = claim.expires_at.max(now()) + CLAIM_TIME;
+    if let Err(error) = save(&mut state, host) {
+        tell(player, host, error);
+        return;
+    }
+    tell(player, host, "领地已续期 30 天。");
+}
+
+pub fn open_member_menu(
+    state: &Mutex<ClaimState>,
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+    add: bool,
+) {
+    let name = player.name(host).unwrap_or_default();
+    let mut state_lock = lock(state);
+    ensure(&mut state_lock, host);
+    let Some(file) = state_lock.file.as_ref() else { return };
+    let Some(claim) = file.claims.iter().find(|claim| claim.is_owner(&name) && claim.expires_at > now()) else {
+        tell(player, host, "你还没有有效领地，请先 /claim 圈地。");
+        return;
+    };
+    let names: Vec<String> = if add {
+        let members = claim.members.clone();
+        host.players()
+            .server_players()
+            .into_iter()
+            .filter_map(|online| online.name(host))
+            .filter(|online| !online.eq_ignore_ascii_case(&name) && !members.iter().any(|m| m.eq_ignore_ascii_case(online)))
+            .collect()
+    } else {
+        claim.members.clone()
+    };
+    drop(state_lock);
+    if names.is_empty() {
+        tell(
+            player,
+            host,
+            if add { "没有可邀请的在线玩家（同伙需在线）。" } else { "领地还没有同伙。" },
+        );
+        return;
+    }
+    let mut items = vec![None; 54];
+    for (slot, target) in names.iter().take(45).enumerate() {
+        items[slot] = crate::menu::item(
+            host,
+            "minecraft:player_head",
+            target,
+            "aqua",
+            &[if add { "点击添加为同伙" } else { "点击移除同伙" }],
+        );
+    }
+    items[53] = crate::menu::item(host, "minecraft:barrier", "关闭", "red", &["关闭菜单"]);
+    let title = Text::literal(if add { "领地 · 邀请同伙" } else { "领地 · 移除同伙" });
+    match host.open_menu(player.uuid(), 6, title, items, MenuReplace::CloseFirst) {
+        Ok(Some(window)) => {
+            lock(state).menus.insert(
+                player.uuid(),
+                MemberMenu { window, add, names },
+            );
+        }
+        Ok(None) => tell(player, host, "菜单打开失败。"),
+        Err(error) => log::warn!("claims: menu open failed: {error:?}"),
+    }
+}
+
+pub fn menu_clicked(
+    state: &Mutex<ClaimState>,
+    host: &mut dyn ServerHost,
+    event: &MenuClickedEvent,
+) -> bool {
+    let menu = {
+        let state = lock(state);
+        state.menus.get(&event.uuid).cloned()
+    };
+    let Some(menu) = menu else { return false };
+    if menu.window != event.window {
+        return false;
+    }
+    let Some(player) = host.player(event.uuid) else { return true };
+    if event.slot == 53 {
+        host.close_menu(event.uuid);
+        return true;
+    }
+    let Some(target) = menu.names.get(event.slot as usize).cloned() else { return true };
+    let result = if menu.add {
+        add_member_name(state, host, player, &target)
+    } else {
+        remove_member_name(state, host, player, &target)
+    };
+    match result {
+        Ok(message) => tell(player, host, message),
+        Err(error) => tell(player, host, error),
+    }
+    host.close_menu(event.uuid);
+    true
+}
+
+pub fn menu_closed(state: &Mutex<ClaimState>, event: &MenuClosedEvent) {
+    let mut state = lock(state);
+    if state.menus.get(&event.uuid).map(|menu| menu.window) == Some(event.window) {
+        state.menus.remove(&event.uuid);
+    }
+}
+
+pub fn owns_claim_at(
+    state: &Mutex<ClaimState>,
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+    x: i32,
+    z: i32,
+) -> bool {
+    let name = player.name(host).unwrap_or_default();
+    let dimension = player.dimension(host).map(|value| value.to_string()).unwrap_or_default();
+    let mut state = lock(state);
+    ensure(&mut state, host);
+    let Some(file) = state.file.as_ref() else { return false };
+    file.claims.iter().any(|claim| {
+        claim.is_owner(&name)
+            && claim.dimension == dimension
+            && claim.expires_at > now()
+            && claim.contains(f64::from(x), f64::from(z))
+    })
 }
 
 fn can_edit(

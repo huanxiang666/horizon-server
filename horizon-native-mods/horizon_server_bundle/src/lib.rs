@@ -6,10 +6,12 @@ mod claims;
 mod economy;
 mod essentials;
 mod floodgate;
+mod gwork;
 mod menu;
 mod protection;
 mod real_ip;
 mod scoreboard;
+mod shop;
 mod vip;
 
 use mod_api::__private::native::BuiltMod;
@@ -42,6 +44,8 @@ pub struct ServerBundle {
     scoreboard: Mutex<scoreboard::ScoreboardState>,
     vip: Mutex<vip::VipState>,
     claims: Mutex<claims::ClaimState>,
+    gwork: Mutex<gwork::GworkState>,
+    shop: Mutex<shop::ShopState>,
 }
 
 #[mod_api::__subscriptions]
@@ -78,6 +82,7 @@ impl Hooks for ServerBundle {
         auth::server_tick(&self.auth, host, event);
         essentials::server_tick(&self.essentials, host, event);
         claims::server_tick(&self.claims, host, event);
+        gwork::server_tick(&self.gwork, host, event);
         protection::server_tick(host, event);
         scoreboard::tick(&self.scoreboard, &self.economy, host, event);
     }
@@ -112,6 +117,8 @@ impl Hooks for ServerBundle {
         menu::register_commands(event);
         vip::register_commands(event);
         claims::register_commands(event);
+        gwork::register_commands(event);
+        shop::register_commands(event);
         essentials::register_commands(event);
     }
 
@@ -136,6 +143,14 @@ impl Hooks for ServerBundle {
         if matches!(flow, Flow::Cancel) {
             return flow;
         }
+        let flow = gwork::registered_player_command(&self.gwork, &self.economy, host, event);
+        if matches!(flow, Flow::Cancel) {
+            return flow;
+        }
+        let flow = shop::registered_player_command(&self.shop, &self.claims, host, event);
+        if matches!(flow, Flow::Cancel) {
+            return flow;
+        }
         essentials::registered_player_command(
             &self.auth,
             &self.essentials,
@@ -155,7 +170,11 @@ impl Hooks for ServerBundle {
         if matches!(flow, Flow::Cancel) {
             return flow;
         }
-        claims::break_block(&self.claims, host, event)
+        let flow = claims::break_block(&self.claims, host, event);
+        if matches!(flow, Flow::Cancel) {
+            return flow;
+        }
+        shop::break_block(&self.shop, host, event)
     }
 
     fn entity_place(&self, host: &mut dyn ServerHost, event: &mut EntityPlaceEvent) -> Flow {
@@ -170,8 +189,12 @@ impl Hooks for ServerBundle {
         auth::attack_entity(&self.auth, host, event)
     }
 
-    fn right_click_block(&self, _host: HostSide<'_>, event: &mut RightClickBlockEvent<'_>) -> Flow {
-        auth::right_click_block(&self.auth, event)
+    fn right_click_block(&self, host: HostSide<'_>, event: &mut RightClickBlockEvent<'_>) -> Flow {
+        let flow = auth::right_click_block(&self.auth, event);
+        if matches!(flow, Flow::Cancel) {
+            return flow;
+        }
+        shop::right_click_block(&self.shop, &self.economy, host, event)
     }
 
     fn use_item_on_block(
@@ -203,6 +226,12 @@ impl Hooks for ServerBundle {
     }
 
     fn menu_clicked(&self, host: &mut dyn ServerHost, event: &mut MenuClickedEvent) {
+        if gwork::menu_clicked(&self.gwork, &self.economy, host, event) {
+            return;
+        }
+        if claims::menu_clicked(&self.claims, host, event) {
+            return;
+        }
         menu::menu_clicked(
             &self.menu,
             &self.auth,
@@ -210,6 +239,7 @@ impl Hooks for ServerBundle {
             &self.essentials,
             &self.vip,
             &self.claims,
+            &self.gwork,
             host,
             event,
         );
@@ -217,6 +247,8 @@ impl Hooks for ServerBundle {
 
     fn menu_closed(&self, _host: &mut dyn ServerHost, event: &mut MenuClosedEvent) {
         menu::menu_closed(&self.menu, event);
+        gwork::menu_closed(&self.gwork, event);
+        claims::menu_closed(&self.claims, event);
     }
 
     fn player_switch_hotbar_slot_pre(
