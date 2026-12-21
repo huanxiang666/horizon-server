@@ -2375,6 +2375,19 @@ impl Game<'_> {
             gate: Some(gate),
             online,
             forwarding_secret,
+            proxy_protocol: {
+                let enabled = props
+                    .raw
+                    .get(horizon_client::lan::PROXY_PROTOCOL)
+                    .is_some_and(|value| value.trim().eq_ignore_ascii_case("true"));
+                if enabled {
+                    log(
+                        "INFO",
+                        "PROXY protocol headers are read from the local proxy (horizon-proxy-protocol)",
+                    );
+                }
+                enabled
+            },
             arrivals: transfers.as_ref().map(|t| t.expected.clone()),
             log: Some(NetLog {
                 write: Arc::new(log_from),

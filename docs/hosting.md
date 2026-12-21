@@ -400,6 +400,15 @@ through the proxy is refused, and so is a login signed with another secret. With
 `online_mode = true` the file is ignored (with a warning), and an empty file stops the start, because an empty
 secret could be signed by anyone. How the exchange works: [velocity-forwarding.md](velocity-forwarding.md).
 
+### Behind a proxy that sends the PROXY protocol
+
+A local proxy such as ViaProxy can pass each player's address in a PROXY protocol header (v1 text or v2
+binary). Set `horizon-proxy-protocol = true` under `[properties]` in `server.toml` (it is written to
+`server.properties` as `horizon-proxy-protocol=true`) and keep the game's port on loopback. The header must
+come from a loopback peer; any other peer, and any loopback connection without a valid header, is closed
+before the Minecraft handshake. The address in the header is what logs, bans, the status hook and the mods
+see as the player's address.
+
 Bedrock players that join through Geyser and Floodgate arrive with a Floodgate UUID (`00000000-0000-0000-0009-` and
 the Xbox id), which is never on `whitelist.json`. With `white-list=true`, list that prefix in a file
 `whitelist-bypass.txt` beside server.properties (one UUID prefix per line, `#` comments, at least 8 characters) and

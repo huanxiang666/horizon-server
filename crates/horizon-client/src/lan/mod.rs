@@ -55,6 +55,7 @@ pub mod player_shown;
 pub mod playerdata;
 pub mod prediction;
 pub mod provenance;
+mod proxy_protocol;
 mod pullback;
 pub mod recipe_snapshot;
 pub mod recipes;
@@ -265,6 +266,9 @@ pub const HORIZON_CLIENTS_ONLY_REASON: &str =
 /// The server.properties key (server.toml's `server.accept_older_clients`) that lets clients of 1.20.5 to
 /// 26.2 join and play (off unless "true").
 pub const ACCEPT_OLDER_CLIENTS: &str = "horizon-accept-older-clients";
+/// The server.properties key that reads a PROXY protocol header from a loopback proxy
+/// (ViaProxy, say) before the handshake, so players keep their real address (off unless "true").
+pub const PROXY_PROTOCOL: &str = "horizon-proxy-protocol";
 /// What a 26.2 client is told while only its packet ids are translated (#10404).
 pub const OLDER_CLIENTS_UNFINISHED: &str =
     "This server lets 26.2 join, but Horizon cannot translate 26.2 yet: join with 26.3";
@@ -305,6 +309,10 @@ pub struct NetConfig {
     /// Behind a Velocity proxy: the secret its forwarded player information is signed with. Only an offline
     /// server (the proxy authenticates) uses it; without it a login is the plain offline one.
     pub forwarding_secret: Option<Vec<u8>>,
+    /// `horizon-proxy-protocol`: the local proxy sends a PROXY protocol v1/v2 header naming the
+    /// player's real address. Only a loopback peer is accepted, and a connection without the
+    /// header is refused.
+    pub proxy_protocol: bool,
     /// `[transfer]` on: the players a proxy said would arrive
     /// (`arrivals::Transfers`), shared with the hub. A login uses its
     /// expectation up as it starts, once the bans and the whitelist let it in.
@@ -382,6 +390,7 @@ impl NetConfig {
             gate: None,
             online: None,
             forwarding_secret: None,
+            proxy_protocol: false,
             arrivals: None,
             log: None,
             resource_pack: None,
@@ -1882,6 +1891,24 @@ fn admit(
     stream: TcpStream,
     addr: SocketAddr,
 ) -> Option<std::thread::JoinHandle<()>> {
+    // `horizon-proxy-protocol`: the header names the player's address, so the place a
+    // connection takes among the address's limits must be counted under that address.
+    // Reading it needs a thread of its own; only the local proxy is trusted with it.
+    if shared.config.proxy_protocol {
+        if !addr.ip().is_loopback() {
+            drop(stream);
+            return None;
+        }
+        let owner = shared.clone();
+        let worker = shared.clone();
+        let thread = horizon_guest_stack::spawn("horizon-lan-conn".into(), move || {
+            handle_proxied(worker, stream);
+        });
+        if thread.is_err() {
+            owner.turned_away();
+        }
+        return thread.ok();
+    }
     // A thread a connection, where vanilla's Netty has a few for all: past the players the
     // server takes and [`SPARE_CONNECTIONS`] more (logins, server-list pings), a new one is
     // closed at once, so that a flood of sockets can't use up the threads a container allows
@@ -1926,6 +1953,35 @@ fn handle(stream: TcpStream, addr: SocketAddr, counted: Counted) {
         };
         log::warn!("[lan] {peer}: {e}");
     }
+}
+
+/// A connection from the local proxy that starts with a PROXY protocol header: read the
+/// player's address from it, then take the connection's place under that address and serve
+/// it like any other.
+fn handle_proxied(shared: Arc<Shared>, mut stream: TcpStream) {
+    let _ = stream.set_nonblocking(false);
+    if let Err(error) = stream.set_read_timeout(Some(Duration::from_secs(10))) {
+        log::warn!("[lan] PROXY protocol: {error}");
+        return;
+    }
+    let address = match proxy_protocol::read_from(&mut stream) {
+        Ok(address) => address,
+        Err(error) => {
+            log::warn!("[lan] connection without a valid PROXY protocol header: {error}");
+            return;
+        }
+    };
+    let _ = stream.set_read_timeout(None);
+    if conn::refused_on_accept(address.ip()) {
+        return;
+    }
+    let Some(counted) = shared.count(address.ip()) else {
+        shared.turned_away();
+        return;
+    };
+    shared.wait(&counted, &stream);
+    let _unrecorded = Unrecorded(counted.0.clone(), counted.3.clone());
+    handle(stream, address, counted);
 }
 
 /// HttpUtil.getAvailablePort: a free local port.
