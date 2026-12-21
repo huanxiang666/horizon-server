@@ -1,5 +1,6 @@
 //! Java offline authentication backed by a captcha map before password entry.
 
+use crate::theme;
 use argon2::{
     Argon2,
     password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
@@ -30,9 +31,19 @@ const CAPTCHA_CHARSET: &[u8; 32] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const CAPTCHA_LEN: usize = 2;
 const MAP_SIZE: usize = 128;
 const MAP_LEN: usize = MAP_SIZE * MAP_SIZE;
-const MAP_BACKGROUND: u8 = 29 * 4 + 1;
+const MAP_BORDER: u8 = 28 * 4 + 1;
+// Strawberry palette for the captcha map: pink paper, red border, white glyphs.
+const MAP_BACKGROUND: u8 = 20 * 4 + 1;
 const MAP_FOREGROUND: u8 = 8 * 4 + 2;
-const MAP_BORDER: u8 = 8 * 4;
+// Per-IP authentication guards (in memory, reset on restart).
+const IP_FAIL_WINDOW: Duration = Duration::from_secs(300);
+const IP_FAIL_LIMIT: usize = 8;
+const IP_BLOCK: Duration = Duration::from_secs(600);
+const IP_REG_WINDOW: Duration = Duration::from_secs(3600);
+const IP_REG_LIMIT: usize = 3;
+const GLOBAL_REG_WINDOW: Duration = Duration::from_secs(3600);
+const GLOBAL_REG_LIMIT: usize = 30;
+const MAX_ACCOUNTS: usize = 5000;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Account {
@@ -97,10 +108,25 @@ struct Session {
     saved_slot: Option<Option<ItemStack>>,
     saved_selected: Option<usize>,
     saved_abilities: Option<PlayerAbilities>,
+    saved_location: Option<SavedLocation>,
     captcha_failures: u8,
     password_failures: u8,
     real_ip: String,
     username: String,
+}
+
+#[derive(Clone, Debug)]
+struct SavedLocation {
+    dimension: String,
+    pos: [f64; 3],
+    rotation: Option<[f32; 2]>,
+}
+
+#[derive(Default)]
+struct IpGuard {
+    failures: Vec<Instant>,
+    registrations: Vec<Instant>,
+    blocked_until: Option<Instant>,
 }
 
 #[derive(Debug)]
@@ -109,6 +135,8 @@ pub struct AuthState {
     load_error: Option<String>,
     sessions: HashMap<u128, Session>,
     next_map_id: i32,
+    ip_guards: HashMap<String, IpGuard>,
+    global_registrations: Vec<Instant>,
 }
 
 impl Default for AuthState {
@@ -118,6 +146,8 @@ impl Default for AuthState {
             load_error: None,
             sessions: HashMap::new(),
             next_map_id: MAP_ID_BASE,
+            ip_guards: HashMap::new(),
+            global_registrations: Vec::new(),
         }
     }
 }
@@ -130,6 +160,56 @@ impl AuthState {
             self.next_map_id = MAP_ID_BASE;
         }
         id
+    }
+
+    fn blocked_seconds(&self, ip: &str, now: Instant) -> Option<u64> {
+        self.ip_guards
+            .get(ip)
+            .and_then(|guard| guard.blocked_until)
+            .and_then(|until| (until > now).then(|| (until - now).as_secs().max(1)))
+    }
+
+    fn record_failure(&mut self, ip: &str, now: Instant) -> Option<u64> {
+        let guard = self.ip_guards.entry(ip.to_string()).or_default();
+        guard
+            .failures
+            .retain(|time| now.duration_since(*time) < IP_FAIL_WINDOW);
+        guard.failures.push(now);
+        if guard.failures.len() >= IP_FAIL_LIMIT {
+            guard.failures.clear();
+            guard.blocked_until = Some(now + IP_BLOCK);
+            return Some(IP_BLOCK.as_secs());
+        }
+        None
+    }
+
+    fn clear_failures(&mut self, ip: &str) {
+        if let Some(guard) = self.ip_guards.get_mut(ip) {
+            guard.failures.clear();
+            guard.blocked_until = None;
+        }
+    }
+
+    fn check_registration(&mut self, ip: &str, now: Instant) -> Result<(), String> {
+        self.global_registrations
+            .retain(|time| now.duration_since(*time) < GLOBAL_REG_WINDOW);
+        if self.global_registrations.len() >= GLOBAL_REG_LIMIT {
+            return Err("当前注册人数过多，请稍后再试。".to_string());
+        }
+        let guard = self.ip_guards.entry(ip.to_string()).or_default();
+        guard
+            .registrations
+            .retain(|time| now.duration_since(*time) < IP_REG_WINDOW);
+        if guard.registrations.len() >= IP_REG_LIMIT {
+            return Err("同一 IP 注册过于频繁，请稍后再试。".to_string());
+        }
+        Ok(())
+    }
+
+    fn record_registration(&mut self, ip: &str, now: Instant) {
+        let guard = self.ip_guards.entry(ip.to_string()).or_default();
+        guard.registrations.push(now);
+        self.global_registrations.push(now);
     }
 }
 
@@ -168,8 +248,43 @@ fn lock(state: &Mutex<AuthState>) -> std::sync::MutexGuard<'_, AuthState> {
     state.lock().unwrap_or_else(|poison| poison.into_inner())
 }
 
+fn style_line(line: &str) -> Text {
+    let lower = line.to_ascii_lowercase();
+    let bad = [
+        "失败",
+        "错误",
+        "不对",
+        "不可用",
+        "请先",
+        "不存在",
+        "过多",
+        "超时",
+        "已存在",
+        "不一致",
+    ]
+    .iter()
+    .any(|word| lower.contains(word));
+    let good = ["成功", "正确", "通过", "欢迎回来", "已识别"]
+        .iter()
+        .any(|word| lower.contains(word));
+    let (color, bold) = if line.starts_with("🍓") {
+        (theme::PINK, true)
+    } else if bad {
+        (theme::RED, true)
+    } else if good {
+        (theme::GREEN, true)
+    } else {
+        (theme::WHITE, false)
+    };
+    theme::t(line, color, bold)
+}
+
 fn send(player: PlayerRef, host: &mut dyn ServerHost, line: impl Into<String>) {
-    match player.tell(host, Text::literal(line)) {
+    send_styled(player, host, style_line(&line.into()));
+}
+
+fn send_styled(player: PlayerRef, host: &mut dyn ServerHost, text: Text) {
+    match player.tell(host, text) {
         Ok(true) => {}
         Ok(false) => log::warn!(
             "auth: player {} was offline while sending a message",
@@ -463,8 +578,12 @@ fn issue_captcha(
     let colors = draw_captcha(&code, &noise);
     let map_id = state.allocate_map_id();
     let mut stack = map_stack(host, map_id)?;
-    let map_name = Text::literal("验证码地图");
-    let map_lore = [Text::literal("直接输入地图上的 2 位字符")];
+    let map_name = theme::t("🍓 草莓验证码地图", theme::PINK, true);
+    let map_lore = [theme::t(
+        "看地图上的 2 位字符 · 输入 /c <字符> 或直接输入",
+        theme::WHITE,
+        false,
+    )];
     if let Err(error) = stack.set_display(host, Some(&map_name), &map_lore) {
         log::warn!(
             "auth: could not name captcha map for {}: {error:?}",
@@ -606,6 +725,17 @@ fn teleport_to_spawn(host: &mut dyn ServerHost, player: PlayerRef) -> bool {
         .teleport_to_level(host, "minecraft:overworld", pos, Some(rotation))
 }
 
+fn restore_location(host: &mut dyn ServerHost, player: PlayerRef, saved: Option<SavedLocation>) {
+    if let Some(saved) = saved {
+        if !player
+            .entity()
+            .teleport_to_level(host, &saved.dimension, saved.pos, saved.rotation)
+        {
+            log::warn!("auth: could not restore location for {}", player.uuid());
+        }
+    }
+}
+
 fn take_restore_parts(
     session: &mut Session,
 ) -> (
@@ -613,6 +743,7 @@ fn take_restore_parts(
     Option<Option<ItemStack>>,
     Option<usize>,
     Option<PlayerAbilities>,
+    Option<SavedLocation>,
 ) {
     session.map_id = None;
     session.code = None;
@@ -621,6 +752,7 @@ fn take_restore_parts(
         session.saved_slot.take(),
         session.saved_selected.take(),
         session.saved_abilities.take(),
+        session.saved_location.take(),
     )
 }
 
@@ -668,6 +800,7 @@ pub fn player_logged_in(
                     old.saved_selected,
                 );
                 restore_abilities(host, player, old.saved_abilities);
+                restore_location(host, player, old.saved_location);
                 state = lock(auth);
             }
             state.sessions.insert(
@@ -681,6 +814,7 @@ pub fn player_logged_in(
                     saved_slot: None,
                     saved_selected: None,
                     saved_abilities: None,
+                    saved_location: None,
                     captcha_failures: 0,
                     password_failures: 0,
                     real_ip,
@@ -698,6 +832,18 @@ pub fn player_logged_in(
 
     let mut state = lock(auth);
     ensure_accounts(host, &mut state);
+    if let Some(seconds) = state.blocked_seconds(&real_ip, Instant::now()) {
+        drop(state);
+        let _ = player.disconnect(
+            host,
+            theme::t(
+                format!("🍓 尝试次数过多，请 {} 分钟后再试", (seconds + 59) / 60),
+                theme::RED,
+                true,
+            ),
+        );
+        return;
+    }
     if let Some(old) = state.sessions.remove(&event.player) {
         drop(state);
         restore_inventory(
@@ -708,6 +854,7 @@ pub fn player_logged_in(
             old.saved_selected,
         );
         restore_abilities(host, player, old.saved_abilities);
+        restore_location(host, player, old.saved_location);
         state = lock(auth);
     }
     let previous_ip = state
@@ -721,9 +868,7 @@ pub fn player_logged_in(
                 .get(&key)
                 .is_some_and(|ip| ip == &real_ip)
     });
-    let ip_changed = previous_ip
-        .as_ref()
-        .is_some_and(|ip| ip != &real_ip);
+    let ip_changed = previous_ip.as_ref().is_some_and(|ip| ip != &real_ip);
     if auto_login {
         if let Some(old) = state.sessions.remove(&event.player) {
             drop(state);
@@ -735,6 +880,7 @@ pub fn player_logged_in(
                 old.saved_selected,
             );
             restore_abilities(host, player, old.saved_abilities);
+            restore_location(host, player, old.saved_location);
             state = lock(auth);
         }
         state.sessions.insert(
@@ -748,6 +894,7 @@ pub fn player_logged_in(
                 saved_slot: None,
                 saved_selected: None,
                 saved_abilities: None,
+                saved_location: None,
                 captcha_failures: 0,
                 password_failures: 0,
                 real_ip,
@@ -764,6 +911,14 @@ pub fn player_logged_in(
         );
         return;
     }
+    let saved_location = player
+        .dimension(host)
+        .zip(player.entity().position(host))
+        .map(|(dimension, pos)| SavedLocation {
+            dimension: dimension.to_string(),
+            pos,
+            rotation: player.entity().rotation(host),
+        });
     let saved_inventory = match player.take_inventory(host) {
         Ok(items) => Some(items),
         Err(error) => {
@@ -811,6 +966,7 @@ pub fn player_logged_in(
             saved_slot: None,
             saved_selected,
             saved_abilities,
+            saved_location,
             captcha_failures: 0,
             password_failures: 0,
             real_ip: real_ip.clone(),
@@ -824,11 +980,18 @@ pub fn player_logged_in(
     let _ = teleport_to_spawn(host, player);
 
     if ip_changed {
-        send(
-            player,
-            host,
-            format!("检测到登录 IP 变化（之前 {}，当前 {}），请重新验证验证码和密码。", previous_ip.unwrap_or_default(), real_ip),
-        );
+        let mut msg = theme::t("🍓 检测到登录地点变化", theme::PINK, true);
+        msg = msg.append(Text::literal("\n")).append(theme::t(
+            "为保护账号，已暂时传送回主城",
+            theme::WHITE,
+            false,
+        ));
+        msg = msg.append(Text::literal("\n")).append(theme::t(
+            "验证成功后将回到原来的位置",
+            theme::LIGHT,
+            false,
+        ));
+        send_styled(player, host, msg);
     }
 
     if let Some(error) = load_error {
@@ -848,20 +1011,36 @@ pub fn player_logged_in(
             } else {
                 drop(state);
                 let after = match next {
-                    CaptchaNext::Register => "然后输入 /reg <密码> 或 /r <密码> 注册",
-                    CaptchaNext::Login => "然后输入 /login <密码> 或 /l <密码> 登录",
+                    CaptchaNext::Register => "输入 /reg <密码> 或 /r <密码> 注册",
+                    CaptchaNext::Login => "输入 /login <密码> 或 /l <密码> 登录",
                 };
-                send(
-                    player,
-                    host,
-                    format!(
-                        "请查看地图上的 2 位验证码，直接在聊天栏输入字符（无需点开地图；也可 /captcha <字符>），{after}。"
-                    ),
-                );
+                let mut msg = theme::t("🍓 甜蜜草莓 · 登录验证 🍓", theme::PINK, true);
+                msg = msg.append(Text::literal("\n")).append(theme::t(
+                    "① 看手中第 9 格地图上的 2 位字符",
+                    theme::WHITE,
+                    false,
+                ));
+                msg = msg.append(Text::literal("\n")).append(theme::t(
+                    "② 直接输入，或 /c <字符>（也支持 c <字符>）",
+                    theme::WHITE,
+                    false,
+                ));
+                msg = msg.append(Text::literal("\n")).append(theme::t(
+                    format!("③ 验证后{after}"),
+                    theme::LIGHT,
+                    false,
+                ));
+                send_styled(player, host, msg);
                 let _ = player.title_times(host, 10, 60, 10);
-                let _ = player.title(host, Text::literal("验证码在手中的地图"));
-                let _ = player.subtitle(host, Text::literal("按 9 选中地图，或直接输入 2 位字符"));
-                let _ = player.action_bar(host, Text::literal("看第 9 格地图 · 缺图时可重连"));
+                let _ = player.title(host, theme::t("🍓 甜蜜草莓", theme::PINK, true));
+                let _ = player.subtitle(
+                    host,
+                    theme::t("看第 9 格地图 · 输入 2 位验证码", theme::WHITE, false),
+                );
+                let _ = player.action_bar(
+                    host,
+                    theme::t("🍓 验证码在手中地图 · /c <字符>", theme::LIGHT, false),
+                );
             }
         }
         Phase::RegisterPending => {
@@ -900,7 +1079,7 @@ pub fn player_leaving(
             log::warn!("auth: leave broadcast failed: {error}");
         }
     }
-    let (saved_inventory, saved_slot, saved_selected, saved_abilities) = {
+    let (saved_inventory, saved_slot, saved_selected, saved_abilities, saved_location) = {
         let mut state = lock(auth);
         let Some(session) = state.sessions.get_mut(&event.player) else {
             return;
@@ -908,6 +1087,7 @@ pub fn player_leaving(
         take_restore_parts(session)
     };
     if let Some(player) = host.player(event.player) {
+        restore_location(host, player, saved_location);
         restore_inventory(host, player, saved_inventory, saved_slot, saved_selected);
         restore_abilities(host, player, saved_abilities);
     }
@@ -933,7 +1113,7 @@ pub fn server_tick(
             .collect()
     };
     for uuid in expired {
-        let (saved_inventory, saved_slot, saved_selected, saved_abilities) = {
+        let (saved_inventory, saved_slot, saved_selected, saved_abilities, saved_location) = {
             let mut state = lock(auth);
             let Some(session) = state.sessions.remove(&uuid) else {
                 continue;
@@ -942,11 +1122,12 @@ pub fn server_tick(
             take_restore_parts(&mut session)
         };
         if let Some(player) = host.player(uuid) {
+            restore_location(host, player, saved_location);
             restore_inventory(host, player, saved_inventory, saved_slot, saved_selected);
             restore_abilities(host, player, saved_abilities);
             match player.disconnect(
                 host,
-                Text::literal("登录超时（60 秒），请重新连接并完成登录。"),
+                theme::t("🍓 登录超时，请重新连接完成验证", theme::RED, true),
             ) {
                 Ok(true) => {}
                 Ok(false) => log::warn!("auth: timeout disconnect returned false for {uuid}"),
@@ -1025,7 +1206,19 @@ pub fn server_chat(
     event.cancelled = true;
     if is_captcha_phase(auth, event.player) {
         if let Some(player) = host.player(event.player) {
-            handle_captcha_input(auth, host, player, event.raw_text);
+            let raw = event.raw_text.trim();
+            let lowered = raw.to_ascii_lowercase();
+            let input = if let Some(rest) = lowered.strip_prefix("c ") {
+                &raw[raw.len() - rest.len()..]
+            } else if let Some(rest) = lowered.strip_prefix("captcha ") {
+                &raw[raw.len() - rest.len()..]
+            } else if raw.len() == CAPTCHA_LEN + 1 && raw.as_bytes()[0].eq_ignore_ascii_case(&b'c')
+            {
+                &raw[1..]
+            } else {
+                raw
+            };
+            handle_captcha_input(auth, host, player, input);
         }
     } else {
         let message =
@@ -1047,7 +1240,7 @@ fn command_root(command: &str) -> &str {
 fn is_auth_command(root: &str) -> bool {
     matches!(
         root,
-        "login" | "l" | "register" | "reg" | "r" | "captcha" | "cp" | "changepassword"
+        "login" | "l" | "register" | "reg" | "r" | "captcha" | "c" | "cp" | "changepassword"
     )
 }
 
@@ -1075,6 +1268,7 @@ pub fn register_commands(event: &mut mod_api::RegisterCommandsEvent<'_>) {
         Command::new("reg <password:word> [confirm:word]"),
         Command::new("r <password:word> [confirm:word]"),
         Command::new("captcha <code:word>"),
+        Command::new("c <code:word>"),
         Command::new("cp <old:word> <new:word>"),
         Command::new("changepassword <old:word> <new:word>"),
     ]);
@@ -1113,7 +1307,7 @@ fn handle_login(
                 tell(
                     player,
                     host,
-                    "请先查看地图并直接输入 2 位验证码，然后再登录。",
+                    "请先看地图并输入 2 位验证码（直接输入或 /c <字符>），然后再登录。",
                 );
                 return;
             }
@@ -1140,16 +1334,40 @@ fn handle_login(
 
     if !verify_password(args[0], &password_hash, &name) {
         let mut state = lock(auth);
-        let Some(session) = state.sessions.get_mut(&uuid) else {
-            return;
+        let (ip, remaining) = {
+            let Some(session) = state.sessions.get_mut(&uuid) else {
+                return;
+            };
+            session.password_failures = session.password_failures.saturating_add(1);
+            (
+                session.real_ip.clone(),
+                PASSWORD_FAIL_LIMIT.saturating_sub(session.password_failures),
+            )
         };
-        session.password_failures = session.password_failures.saturating_add(1);
-        if session.password_failures >= PASSWORD_FAIL_LIMIT {
+        let blocked = state.record_failure(&ip, Instant::now());
+        if let Some(seconds) = blocked {
             drop(state);
-            let _ = player.disconnect(host, Text::literal("密码错误次数过多，请重新连接后再试。"));
+            let _ = player.disconnect(
+                host,
+                theme::t(
+                    format!("🍓 尝试次数过多，请 {} 分钟后再试", (seconds + 59) / 60),
+                    theme::RED,
+                    true,
+                ),
+            );
+        } else if remaining == 0 {
+            drop(state);
+            let _ = player.disconnect(
+                host,
+                theme::t("🍓 密码错误次数过多，请重新连接后再试", theme::RED, true),
+            );
         } else {
             drop(state);
-            tell(player, host, "密码错误，请重试。");
+            tell(
+                player,
+                host,
+                &format!("🍓 密码不对，还可尝试 {remaining} 次"),
+            );
         }
         return;
     }
@@ -1159,30 +1377,36 @@ fn handle_login(
         tell(player, host, "账号数据不可用，请联系管理员。");
         return;
     };
-    let Some(entry) = next.accounts.get_mut(&key) else {
-        tell(player, host, "账号数据不存在，请重新连接。");
+    let Some(real_ip) = state
+        .sessions
+        .get(&uuid)
+        .map(|session| session.real_ip.clone())
+    else {
         return;
     };
-    entry.last_login_at = now;
-    let real_ip = {
-        let Some(session) = state.sessions.get(&uuid) else {
-            return;
-        };
-        session.real_ip.clone()
-    };
-    next.auto_login_ips.insert(key.clone(), real_ip);
-    if needs_password_upgrade(&entry.password_hash) {
-        match hash_password(args[0]) {
-            Ok(upgraded) => entry.password_hash = upgraded,
-            Err(error) => log::warn!("auth: could not upgrade legacy password hash: {error}"),
+    let today = now / 86_400;
+    if let Some(entry) = next.accounts.get_mut(&key) {
+        entry.last_login_at = now;
+        entry.last_captcha_at = now;
+        if needs_password_upgrade(&entry.password_hash) {
+            match hash_password(args[0]) {
+                Ok(upgraded) => entry.password_hash = upgraded,
+                Err(error) => log::warn!("auth: could not upgrade legacy password hash: {error}"),
+            }
         }
+    } else {
+        tell(player, host, "账号数据不存在，请重新连接。");
+        return;
     }
+    next.auto_login_ips.insert(key.clone(), real_ip.clone());
+    next.captcha_ips.insert(real_ip.clone(), today);
     if let Err(error) = save_accounts(host, &next) {
         log::error!("auth: {error}");
         tell(player, host, "保存登录状态失败，请稍后重试。");
         return;
     }
     state.accounts = Some(next);
+    state.clear_failures(&real_ip);
     let Some(session) = state.sessions.get_mut(&uuid) else {
         return;
     };
@@ -1193,17 +1417,21 @@ fn handle_login(
     let saved_slot = session.saved_slot.take();
     let saved_selected = session.saved_selected.take();
     let saved_abilities = session.saved_abilities.take();
+    let saved_location = session.saved_location.take();
     session.phase = Phase::Authenticated;
     session.password_failures = 0;
     session.captcha_failures = 0;
     session.code = None;
     session.map_id = None;
     drop(state);
+    restore_location(host, player, saved_location);
     restore_inventory(host, player, saved_inventory, saved_slot, saved_selected);
     grant_flight(host, player, saved_abilities);
     crate::menu::give_clock(host, player);
     announce_join(host, player);
-    send(player, host, "登录成功，欢迎回来。");
+    let mut msg = theme::t(format!("🍓 欢迎回来，{name}！登录成功"), theme::PINK, true);
+    msg = msg.append(Text::literal("\n")).append(theme::footer());
+    send_styled(player, host, msg);
 }
 
 fn handle_register(
@@ -1229,8 +1457,8 @@ fn handle_register(
     let name = player.name(host).unwrap_or_default();
     let key = normalize_name(&name);
     let now = unix_now();
-    {
-        let state = lock(auth);
+    let real_ip = {
+        let mut state = lock(auth);
         if state.load_error.is_some() {
             tell(player, host, "账号数据不可用，请联系管理员。");
             return;
@@ -1244,7 +1472,7 @@ fn handle_register(
                 tell(
                     player,
                     host,
-                    "请先查看地图并直接输入 2 位验证码，然后再注册。",
+                    "请先看地图并输入 2 位验证码（直接输入或 /c <字符>），然后再注册。",
                 );
                 return;
             }
@@ -1270,7 +1498,21 @@ fn handle_register(
             tell(player, host, "该账号已存在，请使用 /login <密码>。");
             return;
         }
-    }
+        if state
+            .accounts
+            .as_ref()
+            .is_some_and(|accounts| accounts.accounts.len() >= MAX_ACCOUNTS)
+        {
+            tell(player, host, "服务器账号数量已达上限，请联系管理员。");
+            return;
+        }
+        let ip = session.real_ip.clone();
+        if let Err(error) = state.check_registration(&ip, Instant::now()) {
+            tell(player, host, &error);
+            return;
+        }
+        ip
+    };
     let hash = match hash_password(&password) {
         Ok(hash) => hash,
         Err(error) => {
@@ -1287,6 +1529,10 @@ fn handle_register(
         tell(player, host, "该账号已存在，请使用 /login <密码>。");
         return;
     }
+    if next.accounts.len() >= MAX_ACCOUNTS {
+        tell(player, host, "服务器账号数量已达上限，请联系管理员。");
+        return;
+    }
     {
         let Some(session) = state.sessions.get(&uuid) else {
             return;
@@ -1295,13 +1541,13 @@ fn handle_register(
             return;
         }
     }
-    let real_ip = {
-        let Some(session) = state.sessions.get(&uuid) else {
-            return;
-        };
-        session.real_ip.clone()
-    };
-    next.auto_login_ips.insert(key.clone(), real_ip);
+    if let Err(error) = state.check_registration(&real_ip, Instant::now()) {
+        tell(player, host, &error);
+        return;
+    }
+    let today = now / 86_400;
+    next.auto_login_ips.insert(key.clone(), real_ip.clone());
+    next.captcha_ips.insert(real_ip.clone(), today);
     next.accounts.insert(
         key.clone(),
         Account {
@@ -1318,6 +1564,8 @@ fn handle_register(
         return;
     }
     state.accounts = Some(next);
+    state.record_registration(&real_ip, Instant::now());
+    state.clear_failures(&real_ip);
     let Some(session) = state.sessions.get_mut(&uuid) else {
         return;
     };
@@ -1325,23 +1573,26 @@ fn handle_register(
     let saved_slot = session.saved_slot.take();
     let saved_selected = session.saved_selected.take();
     let saved_abilities = session.saved_abilities.take();
+    let saved_location = session.saved_location.take();
     session.phase = Phase::Authenticated;
     session.password_failures = 0;
     session.captcha_failures = 0;
     session.code = None;
     session.map_id = None;
     drop(state);
+    restore_location(host, player, saved_location);
     restore_inventory(host, player, saved_inventory, saved_slot, saved_selected);
     grant_flight(host, player, saved_abilities);
     crate::menu::give_clock(host, player);
     announce_join(host, player);
-    send(
-        player,
-        host,
-        format!(
-            "注册成功！请记住：你的密码是「{password}」。下次登录请使用 /login {password} 或 /l {password}。"
-        ),
-    );
+    let mut msg = theme::t("🍓 注册成功，欢迎加入甜蜜草莓生存！", theme::PINK, true);
+    msg = msg.append(Text::literal("\n")).append(theme::t(
+        "下次登录使用 /login <密码> 或 /l <密码>",
+        theme::WHITE,
+        false,
+    ));
+    msg = msg.append(Text::literal("\n")).append(theme::footer());
+    send_styled(player, host, msg);
 }
 
 fn handle_captcha_input(
@@ -1357,20 +1608,51 @@ fn handle_captcha_input(
         return;
     }
     let mut state = lock(auth);
-    let Some(session) = state.sessions.get_mut(&uuid) else {
-        tell(player, host, "登录会话已失效，请重新连接。");
-        return;
+    let (next, code, ip) = {
+        let Some(session) = state.sessions.get(&uuid) else {
+            drop(state);
+            tell(player, host, "登录会话已失效，请重新连接。");
+            return;
+        };
+        let next = match &session.phase {
+            Phase::CaptchaPending { next } => next.clone(),
+            _ => {
+                drop(state);
+                tell(player, host, "当前没有等待输入的验证码。");
+                return;
+            }
+        };
+        (
+            next,
+            session.code.clone().unwrap_or_default(),
+            session.real_ip.clone(),
+        )
     };
-    let next = match &session.phase {
-        Phase::CaptchaPending { next } => next.clone(),
-        _ => {
-            tell(player, host, "当前没有等待输入的验证码。");
+    if code != input {
+        let blocked = state.record_failure(&ip, Instant::now());
+        let (failures, remaining) = {
+            let Some(session) = state.sessions.get_mut(&uuid) else {
+                return;
+            };
+            session.captcha_failures = session.captcha_failures.saturating_add(1);
+            (
+                session.captcha_failures,
+                CAPTCHA_FAIL_LIMIT.saturating_sub(session.captcha_failures),
+            )
+        };
+        if let Some(seconds) = blocked {
+            drop(state);
+            let _ = player.disconnect(
+                host,
+                theme::t(
+                    format!("🍓 尝试次数过多，请 {} 分钟后再试", (seconds + 59) / 60),
+                    theme::RED,
+                    true,
+                ),
+            );
             return;
         }
-    };
-    if session.code.as_deref() != Some(input.as_str()) {
-        session.captcha_failures = session.captcha_failures.saturating_add(1);
-        if session.captcha_failures >= CAPTCHA_FAIL_LIMIT {
+        if failures >= CAPTCHA_FAIL_LIMIT {
             if let Err(error) = issue_captcha(host, player, &mut state, uuid) {
                 log::error!("auth: {error}");
                 drop(state);
@@ -1381,39 +1663,18 @@ fn handle_captcha_input(
             send(
                 player,
                 host,
-                "验证码连续错误 5 次，已更换新地图，请重新查看并直接输入。",
+                "🍓 验证码连续错误 5 次，已更换新地图，请重新查看并输入 /c <字符>",
             );
         } else {
-            let remaining = CAPTCHA_FAIL_LIMIT - session.captcha_failures;
             drop(state);
             send(
                 player,
                 host,
-                format!("验证码错误，还可尝试 {remaining} 次。"),
+                &format!("🍓 验证码不对，还可尝试 {remaining} 次"),
             );
         }
         return;
     }
-    let ip = session.real_ip.clone();
-    let now = unix_now();
-    let today = now / 86_400;
-    let Some(mut accounts) = state.accounts.clone() else {
-        tell(player, host, "账号数据不可用，请联系管理员。");
-        return;
-    };
-    accounts.captcha_ips.insert(ip, today);
-    if let Some(account) = accounts
-        .accounts
-        .get_mut(&normalize_name(&player.name(host).unwrap_or_default()))
-    {
-        account.last_captcha_at = now;
-    }
-    if let Err(error) = save_accounts(host, &accounts) {
-        log::error!("auth: {error}");
-        tell(player, host, "保存验证码状态失败，请稍后重试。");
-        return;
-    }
-    state.accounts = Some(accounts);
     let Some(session) = state.sessions.get_mut(&uuid) else {
         return;
     };
@@ -1429,12 +1690,12 @@ fn handle_captcha_input(
         CaptchaNext::Register => send(
             player,
             host,
-            "验证码正确。请设置密码：/reg <密码> 或 /r <密码>。",
+            "🍓 验证成功！请设置密码：/reg <密码> 或 /r <密码>",
         ),
         CaptchaNext::Login => send(
             player,
             host,
-            "验证码正确。请输入 /login <密码> 或 /l <密码> 登录。",
+            "🍓 验证成功！请输入 /login <密码> 或 /l <密码> 登录",
         ),
     }
 }
@@ -1509,14 +1770,14 @@ pub fn registered_player_command(
     match root {
         "login" | "l" => handle_login(auth, host, event.player, &args),
         "register" | "reg" | "r" => handle_register(auth, host, event.player, &args),
-        "captcha" => {
+        "captcha" | "c" => {
             if args.len() == 1 {
                 handle_captcha_input(auth, host, event.player, args[0]);
             } else {
                 tell(
                     event.player,
                     host,
-                    "用法：/captcha <字符>，或直接在聊天栏输入验证码。",
+                    "用法：/c <字符>（或 /captcha <字符>），也可直接输入验证码。",
                 );
             }
         }

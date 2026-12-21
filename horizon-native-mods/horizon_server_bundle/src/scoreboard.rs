@@ -1,10 +1,11 @@
 //! Right-side scoreboard: server name, latency, memory, TPS and coins.
 
 use crate::economy::EconomyState;
+use crate::theme;
 use mod_api::text::TextStyle;
 use mod_api::{
     ConfigFileError, ConfigPath, ServerHost, ServerTickEvent, ServerTickPhase, Sidebar,
-    Text,
+    SidebarLine, Text,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Mutex;
@@ -135,7 +136,7 @@ pub fn tick(
     if !matches!(event.phase, ServerTickPhase::ServerTickEnd { .. }) {
         return;
     }
-    let should_emit = {
+    let (should_emit, tps) = {
         let mut state = lock(scoreboard);
         state.ticks += 1;
         let now = Instant::now();
@@ -149,31 +150,82 @@ pub fn tick(
         if emit {
             state.last_emit = now;
         }
-        emit
+        (emit, state.tps)
     };
     if !should_emit {
         return;
     }
     let players = host.players().server_players();
+    let online = players.len();
     for player in players {
         let Some(player_name) = player.name(host) else {
             continue;
         };
-        let sidebar = Sidebar::new(styled("G8.WORK", "gold"), Vec::new());
-        let header = styled("G8.WORK", "gold");
-        let footer = styled("G8.WORK", "gray");
+        let latency = host.player_latency(player).unwrap_or(0).max(0);
+        let coins = crate::economy::balance_of(economy_state, host, &player_name).unwrap_or(0);
+        let header = theme::t(
+            format!("🍓 甜蜜草莓生存 · TPS {tps:.1} · 在线 {online}"),
+            theme::PINK,
+            true,
+        );
+        let footer = theme::t(
+            format!("🌐 {}   💬 QQ群 {}", theme::SERVER_IP, theme::QQ_GROUP),
+            theme::GREEN,
+            false,
+        );
         if let Err(error) = player.tab_list(host, &header, &footer) {
-            log::warn!("scoreboard: could not set tab list for {}: {error}", player.uuid());
+            log::warn!(
+                "scoreboard: could not set tab list for {}: {error}",
+                player.uuid()
+            );
         }
         let shown = crate::vip::tab_display_name(vip_state, host, &player_name);
-        if let Err(error) = player.set_list_name(host, Some(styled(shown, "white"))) {
-            log::warn!("scoreboard: could not set tab name for {}: {error}", player.uuid());
+        let tab_name = theme::t(shown, theme::WHITE, false)
+            .append(theme::t(" | ", theme::GRAY, false))
+            .append(theme::t(format!("{latency}ms"), theme::GREEN, false))
+            .append(theme::t(" | ", theme::GRAY, false))
+            .append(theme::t(format!("{coins}金币"), theme::GOLD, false));
+        if let Err(error) = player.set_list_name(host, Some(tab_name)) {
+            log::warn!(
+                "scoreboard: could not set tab name for {}: {error}",
+                player.uuid()
+            );
         }
+        let lines = vec![
+            SidebarLine::new(
+                theme::t(format!("👤 {player_name}"), theme::WHITE, false),
+                None,
+            ),
+            SidebarLine::new(
+                theme::t(format!("💰 金币：{coins}"), theme::GOLD, false),
+                None,
+            ),
+            SidebarLine::new(
+                theme::t(format!("📶 延迟：{latency} ms"), theme::GREEN, false),
+                None,
+            ),
+            SidebarLine::new(
+                theme::t(format!("⚡ TPS：{tps:.1}"), theme::GREEN, false),
+                None,
+            ),
+            SidebarLine::new(
+                theme::t(
+                    format!("🌐 服务器：{}", theme::SERVER_IP),
+                    theme::PINK,
+                    false,
+                ),
+                None,
+            ),
+            SidebarLine::new(
+                theme::t(format!("💬 QQ群：{}", theme::QQ_GROUP), theme::LIGHT, false),
+                None,
+            ),
+        ];
+        let sidebar = Sidebar::new(theme::t("🍓 甜蜜草莓生存", theme::PINK, true), lines);
         if let Err(error) = player.set_sidebar(host, Some(sidebar)) {
             log::warn!("scoreboard: could not update {}: {error}", player.uuid());
         }
     }
-    let _ = (economy_state, host);
 }
 
 #[cfg(test)]

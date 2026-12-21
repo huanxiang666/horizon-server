@@ -4,9 +4,10 @@
 
 use crate::economy::{self, EconomyState};
 use crate::menu;
+use crate::theme;
 use mod_api::{
-    Command, ConfigFileError, ConfigPath, Flow, Identifier, ItemStack, MenuClosedEvent,
-    MenuClickedEvent, MenuReplace, PlayerRef, RegisteredPlayerCommandEvent, ServerHost,
+    Command, ConfigFileError, ConfigPath, Flow, Identifier, ItemStack, MenuClickedEvent,
+    MenuClosedEvent, MenuReplace, PlayerRef, RegisteredPlayerCommandEvent, ServerHost,
     ServerTickEvent, ServerTickPhase, Text,
 };
 use serde::{Deserialize, Serialize};
@@ -112,7 +113,9 @@ fn parse_pools() -> Vec<Pool> {
         if let Some(rows) = value.get(key).and_then(|row| row.as_array()) {
             for row in rows {
                 let Some(row) = row.as_array() else { continue };
-                let Some(name) = row.first().and_then(|value| value.as_str()) else { continue };
+                let Some(name) = row.first().and_then(|value| value.as_str()) else {
+                    continue;
+                };
                 let min = row.get(1).and_then(|value| value.as_u64()).unwrap_or(1) as u32;
                 let max = row.get(2).and_then(|value| value.as_u64()).unwrap_or(1) as u32;
                 let weight = row.get(3).and_then(|value| value.as_u64()).unwrap_or(0);
@@ -120,10 +123,21 @@ fn parse_pools() -> Vec<Pool> {
                     continue;
                 }
                 let item = format!("minecraft:{}", name.to_ascii_lowercase());
-                items.push(PoolItem { item, min: min.max(1), max: max.max(min), weight });
+                items.push(PoolItem {
+                    item,
+                    min: min.max(1),
+                    max: max.max(min),
+                    weight,
+                });
             }
         }
-        pools.push(Pool { key, label, cost, min_players, items });
+        pools.push(Pool {
+            key,
+            label,
+            cost,
+            min_players,
+            items,
+        });
     }
     pools
 }
@@ -131,7 +145,9 @@ fn parse_pools() -> Vec<Pool> {
 fn load(host: &mut dyn ServerHost) -> Result<GworkFile, String> {
     let path = ConfigPath::new(GWORK_FILE).map_err(|error| error.to_string())?;
     match host.world_data_files().read(&path) {
-        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| format!("GWork 数据格式错误: {error}")),
+        Ok(bytes) => {
+            serde_json::from_slice(&bytes).map_err(|error| format!("GWork 数据格式错误: {error}"))
+        }
         Err(ConfigFileError::NotFound) => Ok(GworkFile::default()),
         Err(error) => Err(format!("读取 GWork 数据失败: {error}")),
     }
@@ -166,7 +182,9 @@ fn save(state: &mut GworkState, host: &mut dyn ServerHost) -> Result<(), String>
     };
     let path = ConfigPath::new(GWORK_FILE).map_err(|error| error.to_string())?;
     let bytes = serde_json::to_vec_pretty(file).map_err(|error| error.to_string())?;
-    host.world_data_files().write(&path, &bytes).map_err(|error| format!("保存 GWork 数据失败: {error}"))
+    host.world_data_files()
+        .write(&path, &bytes)
+        .map_err(|error| format!("保存 GWork 数据失败: {error}"))
 }
 
 fn pick(state: &mut GworkState, pool: &Pool) -> Option<(String, u32)> {
@@ -182,7 +200,9 @@ fn pick(state: &mut GworkState, pool: &Pool) -> Option<(String, u32)> {
         }
         roll -= item.weight;
     }
-    pool.items.last().map(|item| (item.item.clone(), item.min.max(1)))
+    pool.items
+        .last()
+        .map(|item| (item.item.clone(), item.min.max(1)))
 }
 
 fn give_item(host: &mut dyn ServerHost, player: PlayerRef, item: &str, count: u32) -> bool {
@@ -215,6 +235,10 @@ fn broadcast(host: &mut dyn ServerHost, text: impl Into<String>) {
     let _ = host.messages().broadcast(Text::literal(text));
 }
 
+fn broadcast_text(host: &mut dyn ServerHost, text: Text) {
+    let _ = host.messages().broadcast(text);
+}
+
 fn start_round(state: &mut GworkState, host: &mut dyn ServerHost) {
     ensure(state, host);
     let online = host.players().server_players().len().max(1);
@@ -222,7 +246,11 @@ fn start_round(state: &mut GworkState, host: &mut dyn ServerHost) {
     let mut rewards = Vec::new();
     for pool in pools.iter().filter(|pool| pool.min_players <= online) {
         if let Some((item, count)) = pick(state, pool) {
-            rewards.push(Reward { pool: pool.key.to_string(), item, count });
+            rewards.push(Reward {
+                pool: pool.key.to_string(),
+                item,
+                count,
+            });
         }
     }
     let coins = 5 + next_random(state, 96) as i64;
@@ -240,10 +268,27 @@ fn start_round(state: &mut GworkState, host: &mut dyn ServerHost) {
         log::warn!("gwork: {error}");
     }
     if reward_count > 0 {
-        broadcast(
-            host,
-            format!("GWork 第 {round} 轮开启：{reward_count} 项奖励，{online} 人在线，金币 +{coins}。用 /gwork claim 领取。"),
+        let mut msg = theme::t(
+            format!("🍓 甜蜜草莓 · GWork 第 {round} 轮开启 🍓"),
+            theme::PINK,
+            true,
         );
+        msg = msg
+            .append(Text::literal("\n"))
+            .append(theme::t(
+                format!("奖励 {reward_count} 项 · 在线 {online} 人 · 金币 +{coins}"),
+                theme::WHITE,
+                false,
+            ))
+            .append(Text::literal("\n"))
+            .append(theme::footer())
+            .append(Text::literal("\n"))
+            .append(theme::t(
+                "输入 /gwork claim 领取本轮奖励",
+                theme::GOLD,
+                false,
+            ));
+        broadcast_text(host, msg);
     }
 }
 
@@ -265,12 +310,22 @@ fn claim(
         return;
     };
     if file.rewards.is_empty() {
-        let _ = player.tell(host, Text::literal("本轮没有可领取的奖励。"));
+        let _ = player.tell(
+            host,
+            theme::t("🍓 本轮没有可领取的奖励。", theme::RED, true),
+        );
         return;
     }
     if file.claimed.get(&key) == Some(&file.round_id) {
         let left = file.next_round_at.saturating_sub(now());
-        let _ = player.tell(host, Text::literal(format!("本轮已领取，下一轮还有 {left} 秒。")));
+        let _ = player.tell(
+            host,
+            theme::t(
+                format!("🍓 本轮已领取，下一轮还有 {left} 秒。"),
+                theme::GOLD,
+                false,
+            ),
+        );
         return;
     }
     let rewards = file.rewards.clone();
@@ -295,7 +350,14 @@ fn claim(
     }
     let _ = player.tell(
         host,
-        Text::literal(format!("领取成功：{given}/{} 项物品，金币 +{coins}。", rewards.len())),
+        theme::t(
+            format!(
+                "🍓 领取成功：{given}/{} 项物品，金币 +{coins}。",
+                rewards.len()
+            ),
+            theme::GREEN,
+            true,
+        ),
     );
 }
 
@@ -313,12 +375,18 @@ fn lottery(
         return;
     };
     let Some(pool) = pools.iter().find(|pool| pool.cost == cost).cloned() else {
-        let _ = player.tell(host, Text::literal("档位：/gwork 100 | 1000 | 5000 | 10000"));
+        let _ = player.tell(
+            host,
+            Text::literal("档位：/gwork 100 | 1000 | 5000 | 10000"),
+        );
         return;
     };
     let balance = economy::balance_of(economy, host, &name).unwrap_or(0);
     if balance < pool.cost {
-        let _ = player.tell(host, Text::literal(format!("金币不足：需要 {}，当前 {balance}。", pool.cost)));
+        let _ = player.tell(
+            host,
+            Text::literal(format!("金币不足：需要 {}，当前 {balance}。", pool.cost)),
+        );
         return;
     }
     if let Err(error) = economy::take_balance(economy, host, &name, pool.cost) {
@@ -336,10 +404,21 @@ fn lottery(
         return;
     }
     drop(state);
-    broadcast(
-        host,
-        format!("{} 在 {} 池抽中了 {} ×{}（花费 {} 金币）。", name, pool.label, item, count, pool.cost),
+    let mut msg = theme::t(
+        format!("🍓 {} 在 {} 抽中了 {} ×{}！", name, pool.label, item, count),
+        theme::PINK,
+        true,
     );
+    msg = msg
+        .append(Text::literal("\n"))
+        .append(theme::t(
+            format!("花费 {} 金币", pool.cost),
+            theme::GOLD,
+            false,
+        ))
+        .append(Text::literal("\n"))
+        .append(theme::footer());
+    broadcast_text(host, msg);
 }
 
 fn status(state: &Mutex<GworkState>, host: &mut dyn ServerHost, player: PlayerRef) {
@@ -362,27 +441,30 @@ fn status(state: &Mutex<GworkState>, host: &mut dyn ServerHost, player: PlayerRe
         file.round_id,
         left,
         file.coins,
-        if rewards.is_empty() { "无".to_string() } else { rewards },
+        if rewards.is_empty() {
+            "无".to_string()
+        } else {
+            rewards
+        },
         if claimed { "已领取" } else { "未领取" }
     );
     let _ = player.tell(host, Text::literal(line));
 }
 
 fn pool_line(pool: &Pool) -> String {
-    format!("{}池 {} 金币 / 需 {} 人", pool.label, pool.cost, pool.min_players)
+    format!(
+        "{}池 {} 金币 / 需 {} 人",
+        pool.label, pool.cost, pool.min_players
+    )
 }
 
-pub fn open_menu(
-    state: &Mutex<GworkState>,
-    host: &mut dyn ServerHost,
-    player: PlayerRef,
-) {
+pub fn open_menu(state: &Mutex<GworkState>, host: &mut dyn ServerHost, player: PlayerRef) {
     let mut items = vec![None; 54];
     items[10] = menu::item(
         host,
         "minecraft:chest",
         "免费领取本轮奖励",
-        "green",
+        theme::GREEN,
         &["每个账号每轮一次", "/gwork claim"],
     );
     for (slot, cost, id, label) in [
@@ -395,7 +477,7 @@ pub fn open_menu(
             host,
             id,
             label,
-            "gold",
+            theme::GOLD,
             &["点击立即抽一次", "概率按原始 GWork 权重"],
         );
         let _ = cost;
@@ -404,11 +486,11 @@ pub fn open_menu(
         host,
         "minecraft:paper",
         "GWork 状态",
-        "aqua",
+        theme::PINK,
         &["查看本轮剩余时间与奖励", "/gwork status"],
     );
-    items[22] = menu::item(host, "minecraft:barrier", "关闭", "red", &["关闭菜单"]);
-    let title = Text::literal("花式生存 · GWork 奖池");
+    items[22] = menu::item(host, "minecraft:barrier", "关闭", theme::RED, &["关闭菜单"]);
+    let title = theme::t("🍓 GWork 奖池 · 甜蜜草莓", theme::PINK, true);
     match host.open_menu(player.uuid(), 6, title, items, MenuReplace::CloseFirst) {
         Ok(Some(window)) => {
             lock(state).menus.insert(player.uuid(), MenuMark { window });
@@ -501,7 +583,10 @@ pub fn registered_player_command(
         Some(value) => match value.parse::<i64>() {
             Ok(cost) => lottery(state, economy, host, player, cost),
             Err(_) => {
-                let _ = player.tell(host, Text::literal("用法：/gwork claim | /gwork 100 | 1000 | 5000 | 10000"));
+                let _ = player.tell(
+                    host,
+                    Text::literal("用法：/gwork claim | /gwork 100 | 1000 | 5000 | 10000"),
+                );
             }
         },
     }

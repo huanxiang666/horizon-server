@@ -4,11 +4,12 @@
 use crate::auth::AuthState;
 use crate::economy::EconomyState;
 use crate::essentials::{self, EssentialsState};
+use crate::theme;
 use mod_api::text::TextStyle;
 use mod_api::{
     Command, Flow, HostSide, Identifier, InteractionResult, ItemStack, MenuClickedEvent,
     MenuClosedEvent, MenuReplace, PlayerArmSwingEvent, PlayerRef, RegisteredPlayerCommandEvent,
-    RightClickItemEvent, RightClickBlockEvent, ServerHost, Text, UseItemOnBlockEvent,
+    RightClickBlockEvent, RightClickItemEvent, ServerHost, Text, UseItemOnBlockEvent,
 };
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -45,7 +46,7 @@ pub(crate) fn item(
     let title = styled(name, color, true);
     let lines: Vec<Text> = lore
         .iter()
-        .map(|line| styled(line, "gray", false))
+        .map(|line| styled(line, theme::LIGHT, false))
         .collect();
     if let Err(error) = stack.set_display(host, Some(&title), &lines) {
         log::warn!("menu: could not name {id}: {error:?}");
@@ -85,14 +86,14 @@ fn open_menu(
     player: PlayerRef,
 ) {
     if !crate::auth::is_authenticated(auth, player.uuid()) {
-        let _ = player.tell(host, styled("请先完成登录。", "red", false));
+        let _ = player.tell(host, styled("🍓 请先完成登录。", theme::RED, false));
         return;
     }
     give_clock(host, player);
     let mut items = vec![None; 54];
     let filler = item(
         host,
-        "minecraft:gray_stained_glass_pane",
+        "minecraft:pink_stained_glass_pane",
         " ",
         "dark_gray",
         &[],
@@ -105,121 +106,144 @@ fn open_menu(
             }
         }
     }
+    let ip_line = format!("🌐 服务器地址：{}", theme::SERVER_IP);
+    let qq_line = format!("💬 QQ群：{}", theme::QQ_GROUP);
     items[10] = item(
         host,
         "minecraft:compass",
         "主城",
-        "aqua",
-        &["回到世界出生点", "CMI 主城 -55, 77, -201"],
+        theme::PINK,
+        &["回到世界出生点", "甜蜜草莓主城"],
     );
     items[11] = item(
         host,
         "minecraft:red_bed",
         "我的家",
-        "green",
-        &["回到你的家", "原 CMI 家已迁移", "/sethome 重新设定"],
+        theme::GREEN,
+        &["回到你的家", "/sethome 设置新家"],
     );
     items[12] = item(
         host,
         "minecraft:gold_ingot",
         "金币",
-        "gold",
-        &["查看余额", "原 CMI 金币已迁移", "/pay <玩家> <金额>"],
+        theme::GOLD,
+        &["查看余额", "/pay <玩家> <金额>"],
     );
     items[13] = item(
         host,
         "minecraft:chest",
         "箱子商店",
-        "yellow",
-        &["看着自己领地内的箱子输入", "/shop create <每件价格>", "/shop list 查看编号"],
+        theme::GOLD,
+        &[
+            "看着领地内的箱子输入",
+            "/shop create <每件价格>",
+            "/shop list 查看编号",
+        ],
     );
     items[14] = item(
         host,
         "minecraft:nether_star",
         "花式玩法 GWork",
-        "light_purple",
+        theme::PINK,
         &["本轮免费领取 / 四档付费抽奖", "点击打开奖池菜单"],
     );
     items[15] = item(
         host,
         "minecraft:ender_pearl",
         "随机传送 RTP",
-        "light_purple",
+        theme::PINK,
         &["随机传送 ±3000 格", "冷却 60 秒"],
     );
     items[16] = item(
         host,
-        "minecraft:name_tag",
-        "修改密码",
-        "white",
-        &["/cp <旧密码> <新密码>", "新密码至少 8 位"],
-    );
-    items[17] = item(
-        host,
-        "minecraft:glow_ink_sac",
-        "会员颜色 / 头衔",
-        "gold",
-        &[
-            "左键本项：切换聊天颜色",
-            "/vtitle <头衔> 最多5个字",
-            "/vtitle off 关闭头衔 默认VIP",
-        ],
-    );
-    items[18] = item(
-        host,
-        "minecraft:book",
-        "普通玩家指令",
-        "white",
-        &[
-            "/spawn /home /sethome /homes",
-            "/money /pay /tpa /rtp /menu",
-        ],
+        "minecraft:recovery_compass",
+        "死亡返回 /back",
+        theme::RED,
+        &["回到上次死亡地点", "没有死亡记录时不可用"],
     );
     items[19] = item(
         host,
-        "minecraft:diamond",
-        "会员玩家指令",
-        "aqua",
-        &["/prefix 设置聊天前缀颜色", "更多会员功能逐步开放"],
+        "minecraft:writable_book",
+        "修改密码",
+        theme::WHITE,
+        &["/cp <旧密码> <新密码>", "新密码至少 8 位"],
     );
     items[20] = item(
         host,
-        "minecraft:clock",
-        "菜单钟表",
-        "gold",
-        &["手持时钟右键方块打开菜单", "点击本项重新领取"],
+        "minecraft:glow_ink_sac",
+        "会员颜色 / 头衔",
+        theme::GOLD,
+        &[
+            "左键本项：切换聊天颜色",
+            "/vtitle <头衔> 最多5个字",
+            "/vtitle off 关闭头衔",
+        ],
     );
     items[21] = item(
         host,
-        "minecraft:player_head",
-        "在线玩家",
-        "green",
-        &["查看当前在线玩家", "左键刷新列表"],
+        "minecraft:name_tag",
+        "头衔开关",
+        theme::PINK,
+        &[
+            "VIP 默认头衔：VIP",
+            "点击启用 / 关闭自己的头衔",
+            "/vtitle <头衔> 自定义",
+        ],
     );
-    items[22] = item(host, "minecraft:barrier", "关闭", "red", &["关闭菜单"]);
+    items[22] = item(
+        host,
+        "minecraft:book",
+        "普通玩家指令",
+        theme::WHITE,
+        &[
+            "/spawn /home /sethome /homes",
+            "/money /pay /tpa /rtp /back /menu",
+        ],
+    );
     items[23] = item(
         host,
-        "minecraft:feather",
-        "飞行模式",
-        "aqua",
-        &["普通玩家也可使用", "/fly 或点击切换飞行"],
+        "minecraft:diamond",
+        "会员玩家指令",
+        theme::GOLD,
+        &["/prefix 设置聊天前缀颜色", "更多会员功能逐步开放"],
     );
     items[24] = item(
         host,
+        "minecraft:clock",
+        "菜单钟表",
+        theme::GOLD,
+        &["手持时钟右键方块打开菜单", "点击本项重新领取"],
+    );
+    items[25] = item(
+        host,
+        "minecraft:player_head",
+        "在线玩家",
+        theme::GREEN,
+        &["查看当前在线玩家", "左键刷新列表"],
+    );
+    items[28] = item(
+        host,
+        "minecraft:feather",
+        "飞行模式",
+        theme::PINK,
+        &["普通玩家也可使用", "/fly 或点击切换飞行"],
+    );
+    items[29] = item(
+        host,
         "minecraft:oak_sapling",
         "我的领地",
-        "green",
+        theme::GREEN,
         &[
             "一键回到自己的领地中心",
             "/claim 圈地 50×50",
             "有效期 30 天",
         ],
     );
-    items[25] = item(
+    items[30] = item(
         host,
         "minecraft:grass_block",
         "圈地 50×50",
-        "green",
+        theme::GREEN,
         &[
             "需要在 |X| 或 |Z| ≥ 10000",
             "/claim 创建 / 续期",
@@ -228,50 +252,51 @@ fn open_menu(
     );
     items[31] = item(
         host,
-        "minecraft:name_tag",
-        "头衔开关",
-        "aqua",
-        &["VIP 默认头衔：VIP（最多5字）", "点击启用 / 关闭自己的头衔", "/vtitle <头衔> 自定义"],
+        "minecraft:emerald",
+        "邀请同伙",
+        theme::GREEN,
+        &["列出在线玩家并点击添加", "同伙可破坏/放置"],
     );
     items[32] = item(
         host,
-        "minecraft:map",
-        "领地信息",
-        "yellow",
-        &["查看领地范围、到期时间、同伙", "续期后显示最新到期时间", "点击查看"],
-    );
-    items[28] = item(
-        host,
-        "minecraft:player_head",
-        "邀请同伙",
-        "aqua",
-        &["列出在线玩家并点击添加", "同伙可破坏/放置"],
-    );
-    items[29] = item(
-        host,
-        "minecraft:barrier",
+        "minecraft:shears",
         "移除同伙",
-        "red",
+        theme::RED,
         &["列出领地同伙并点击移除", "仅领地主人可用"],
     );
-    items[30] = item(
+    items[33] = item(
         host,
-        "minecraft:clock",
+        "minecraft:sunflower",
         "续期领地",
-        "green",
+        theme::GREEN,
         &["领地有效期 +30 天", "无需回到领地现场"],
     );
-    let title = styled("花式生存 · 主菜单", "gold", true);
+    items[34] = item(
+        host,
+        "minecraft:map",
+        "领地信息",
+        theme::GOLD,
+        &["查看领地范围、到期时间、同伙", "点击查看"],
+    );
+    items[40] = item(
+        host,
+        "minecraft:sweet_berries",
+        "🍓 甜蜜草莓生存",
+        theme::PINK,
+        &[ip_line.as_str(), qq_line.as_str(), "点击查看服务器信息"],
+    );
+    items[49] = item(host, "minecraft:barrier", "关闭", theme::RED, &["关闭菜单"]);
+    let title = theme::t("🍓 甜蜜草莓 · 主菜单", theme::PINK, true);
     match host.open_menu(player.uuid(), 6, title, items, MenuReplace::CloseFirst) {
         Ok(Some(window)) => {
             lock(state).windows.insert(player.uuid(), window);
         }
         Ok(None) => {
-            let _ = player.tell(host, styled("菜单打开失败。", "red", false));
+            let _ = player.tell(host, theme::t("🍓 菜单打开失败。", theme::RED, true));
         }
         Err(error) => {
             log::warn!("menu: open failed for {}: {error:?}", player.uuid());
-            let _ = player.tell(host, styled("菜单打开失败。", "red", false));
+            let _ = player.tell(host, theme::t("🍓 菜单打开失败。", theme::RED, true));
         }
     }
 }
@@ -301,9 +326,9 @@ fn click(
         13 => {
             let _ = player.tell(
                 host,
-                styled(
-                    "箱子商店：看着自己领地内的箱子输入 /shop create <每件价格>；/shop list 查看；右键别人商店的箱子购买。",
-                    "yellow",
+                theme::t(
+                    "🍓 箱子商店：看着自己领地内的箱子输入 /shop create <每件价格>；/shop list 查看；右键别人商店的箱子购买。",
+                    theme::GOLD,
                     false,
                 ),
             );
@@ -312,62 +337,89 @@ fn click(
             crate::gwork::open_menu(gwork_state, host, player);
         }
         15 => essentials::menu_rtp(essentials_state, host, player),
-        16 => {
-            let _ = player.tell(
-                host,
-                styled(
-                    "修改密码：/cp <旧密码> <新密码>（至少 8 位）",
-                    "white",
-                    false,
-                ),
-            );
-        }
-        17 => {
-            let name = player.name(host).unwrap_or_default();
-            match crate::vip::cycle_color(vip_state, host, &name) {
-                Ok(color) => {
-                    let _ = player.tell(
-                        host,
-                        styled(&format!("聊天前缀颜色已切换为 {color}"), "gold", false),
-                    );
-                }
-                Err(error) => {
-                    let _ = player.tell(host, styled(&error, "red", false));
-                }
-            }
-        }
-        18 => {
-            let _ = player.tell(
-                host,
-                styled(
-                    "普通玩家：/spawn /home /sethome /homes /money /pay /tpa /rtp /menu",
-                    "white",
-                    false,
-                ),
-            );
-        }
+        16 => essentials::menu_back(host, player),
         19 => {
             let _ = player.tell(
                 host,
-                styled(
-                    "会员玩家：/color <颜色> 或 #RRGGBB 设置聊天字体颜色；VIP 由 OP /vip 授权。",
-                    "aqua",
+                theme::t(
+                    "🍓 修改密码：/cp <旧密码> <新密码>（至少 8 位）",
+                    theme::WHITE,
                     false,
                 ),
             );
         }
         20 => {
-            give_clock(host, player);
+            let name = player.name(host).unwrap_or_default();
+            match crate::vip::cycle_color(vip_state, host, &name) {
+                Ok(color) => {
+                    let _ = player.tell(
+                        host,
+                        theme::t(
+                            &format!("🍓 聊天前缀颜色已切换为 {color}"),
+                            theme::GREEN,
+                            false,
+                        ),
+                    );
+                }
+                Err(error) => {
+                    let _ = player.tell(host, theme::t(&format!("🍓 {error}"), theme::RED, false));
+                }
+            }
+        }
+        21 => {
+            let name = player.name(host).unwrap_or_default();
+            match crate::vip::toggle_title(vip_state, host, &name) {
+                Ok(on) => {
+                    let _ = player.tell(
+                        host,
+                        theme::t(
+                            if on {
+                                "🍓 头衔已启用。"
+                            } else {
+                                "🍓 头衔已关闭。"
+                            },
+                            if on { theme::GREEN } else { theme::GOLD },
+                            false,
+                        ),
+                    );
+                }
+                Err(error) => {
+                    let _ = player.tell(host, theme::t(&format!("🍓 {error}"), theme::RED, false));
+                }
+            }
+        }
+        22 => {
             let _ = player.tell(
                 host,
-                styled(
-                    "菜单钟表已发放：手持时钟右键方块即可打开菜单。",
-                    "gold",
+                theme::t(
+                    "🍓 普通玩家：/spawn /home /sethome /homes /money /pay /tpa /rtp /back /menu",
+                    theme::WHITE,
                     false,
                 ),
             );
         }
-        21 => {
+        23 => {
+            let _ = player.tell(
+                host,
+                theme::t(
+                    "🍓 会员玩家：/color <颜色> 或 #RRGGBB 设置聊天字体颜色；VIP 由 OP /vip 授权。",
+                    theme::GOLD,
+                    false,
+                ),
+            );
+        }
+        24 => {
+            give_clock(host, player);
+            let _ = player.tell(
+                host,
+                theme::t(
+                    "🍓 菜单钟表已发放：手持时钟右键方块即可打开菜单。",
+                    theme::GOLD,
+                    false,
+                ),
+            );
+        }
+        25 => {
             let names: Vec<String> = host
                 .players()
                 .server_players()
@@ -375,39 +427,34 @@ fn click(
                 .filter_map(|online| online.name(host))
                 .collect();
             let line = if names.is_empty() {
-                "当前没有其他在线玩家。".to_string()
+                "🍓 当前没有其他在线玩家。".to_string()
             } else {
-                format!("在线玩家（{}）：{}", names.len(), names.join("、"))
+                format!("🍓 在线玩家（{}）：{}", names.len(), names.join("、"))
             };
-            let _ = player.tell(host, styled(&line, "green", false));
+            let _ = player.tell(host, theme::t(&line, theme::GREEN, false));
         }
-        22 => {
+        28 => essentials::menu_fly(host, player),
+        29 => crate::claims::menu_claim_home(claims_state, host, player),
+        30 => crate::claims::menu_claim_create(claims_state, host, player),
+        31 => crate::claims::open_member_menu(claims_state, host, player, true),
+        32 => crate::claims::open_member_menu(claims_state, host, player, false),
+        33 => crate::claims::menu_claim_renew(claims_state, host, player),
+        34 => crate::claims::menu_claim_info(claims_state, host, player),
+        40 => {
+            let mut msg = theme::t("🍓 甜蜜草莓生存", theme::PINK, true);
+            msg = msg
+                .append(Text::literal("\n"))
+                .append(theme::footer())
+                .append(Text::literal("\n"))
+                .append(theme::t(
+                    "主城：/spawn · 菜单：/menu · 死亡返回：/back",
+                    theme::WHITE,
+                    false,
+                ));
+            theme::send(player, host, msg);
+        }
+        49 => {
             host.close_menu(event.uuid);
-        }
-        23 => essentials::menu_fly(host, player),
-        24 => crate::claims::menu_claim_home(claims_state, host, player),
-        25 => crate::claims::menu_claim_create(claims_state, host, player),
-        28 => crate::claims::open_member_menu(claims_state, host, player, true),
-        29 => crate::claims::open_member_menu(claims_state, host, player, false),
-        30 => crate::claims::menu_claim_renew(claims_state, host, player),
-        32 => crate::claims::menu_claim_info(claims_state, host, player),
-        31 => {
-            let name = player.name(host).unwrap_or_default();
-            match crate::vip::toggle_title(vip_state, host, &name) {
-                Ok(on) => {
-                    let _ = player.tell(
-                        host,
-                        styled(
-                            if on { "头衔已启用。" } else { "头衔已关闭。" },
-                            if on { "green" } else { "yellow" },
-                            false,
-                        ),
-                    );
-                }
-                Err(error) => {
-                    let _ = player.tell(host, styled(&error, "red", false));
-                }
-            }
         }
         _ => {}
     }
@@ -446,8 +493,7 @@ fn held_clock(host: &dyn ServerHost, player: PlayerRef) -> bool {
         return false;
     };
     slots.into_iter().any(|(slot, stack)| {
-        slot as usize == selected
-            && stack.display_name_plain(host).as_deref() == Some(CLOCK_NAME)
+        slot as usize == selected && stack.display_name_plain(host).as_deref() == Some(CLOCK_NAME)
     })
 }
 

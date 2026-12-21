@@ -12,6 +12,7 @@ mod protection;
 mod real_ip;
 mod scoreboard;
 mod shop;
+mod theme;
 mod vip;
 
 use mod_api::__private::native::BuiltMod;

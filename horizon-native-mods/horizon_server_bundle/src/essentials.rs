@@ -3,6 +3,7 @@
 use crate::auth::{self, AuthState, is_authenticated};
 use crate::economy::{self, EconomyState};
 use crate::scoreboard::{self, ScoreboardState};
+use crate::theme;
 use mod_api::{
     Command, ConfigFileError, ConfigPath, Flow, GameMode, PlayerLeavingEvent, PlayerLoggedOutEvent,
     PlayerRef, RegisteredPlayerCommandEvent, ServerHost, ServerTickEvent, ServerTickPhase, Text,
@@ -162,6 +163,7 @@ pub fn register_commands(event: &mut mod_api::RegisterCommandsEvent<'_>) {
         Command::new("delhome [name:word]"),
         Command::new("homes"),
         Command::new("spawn"),
+        Command::new("back"),
         Command::op("setspawn", 2),
         Command::new("heal"),
         Command::new("feed"),
@@ -196,6 +198,7 @@ fn is_essentials_command(root: &str) -> bool {
             | "delhome"
             | "homes"
             | "spawn"
+            | "back"
             | "setspawn"
             | "heal"
             | "feed"
@@ -240,6 +243,7 @@ pub fn registered_player_command(
         "delhome" => handle_delhome(state, host, event.player, &args),
         "homes" => handle_homes(state, host, event.player, &args),
         "spawn" => handle_spawn(host, event.player),
+        "back" => handle_back(host, event.player),
         "setspawn" => handle_setspawn(host, event.player, permission),
         "heal" => handle_heal(host, event.player),
         "feed" => handle_feed(host, event.player),
@@ -690,9 +694,49 @@ pub(crate) fn menu_money(
 
 fn handle_spawn(host: &mut dyn ServerHost, player: PlayerRef) {
     if teleport_world_spawn(host, player) {
-        send(player, host, "已传送到世界出生点。");
+        let _ = player.tell(
+            host,
+            theme::t("🍓 已回到甜蜜草莓主城。", theme::GREEN, true),
+        );
     } else {
-        send(player, host, "传送失败：无法读取世界出生点。");
+        let _ = player.tell(
+            host,
+            theme::t("🍓 传送失败：无法读取世界出生点。", theme::RED, true),
+        );
+    }
+}
+
+pub(crate) fn menu_back(host: &mut dyn ServerHost, player: PlayerRef) {
+    handle_back(host, player);
+}
+
+fn handle_back(host: &mut dyn ServerHost, player: PlayerRef) {
+    let Some(location) = player.last_death_location(host) else {
+        let _ = player.tell(
+            host,
+            theme::t("🍓 还没有死亡记录，无法 /back。", theme::RED, true),
+        );
+        return;
+    };
+    let block = location.pos();
+    let target = [
+        f64::from(block.x) + 0.5,
+        f64::from(block.y),
+        f64::from(block.z) + 0.5,
+    ];
+    if player
+        .entity()
+        .teleport_to_level(host, &location.dimension().to_string(), target, None)
+    {
+        let _ = player.tell(
+            host,
+            theme::t("🍓 已返回上次死亡地点。", theme::GREEN, true),
+        );
+    } else {
+        let _ = player.tell(
+            host,
+            theme::t("🍓 返回失败：目标维度不可用。", theme::RED, true),
+        );
     }
 }
 
