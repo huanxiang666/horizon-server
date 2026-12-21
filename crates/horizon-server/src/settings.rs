@@ -204,6 +204,8 @@ pub(crate) fn range(section: &str, field: &str) -> Option<std::ops::RangeInclusi
             "max_viewed_loaded_chunks_per_level" | "max_viewed_ticking_chunks_per_level",
         ) => Some(0..=1_048_576),
         ("server", "max_players") => Some(1..=1000),
+        ("engine", "memory_limit_mb") => Some(0..=1_048_576),
+        ("engine", "cpu_limit_percent") => Some(0..=100),
         ("backups", "keep") => Some(config::BACKUPS_KEEP),
         ("entities", "despawn_range_hard") => Some(1..=128),
         ("entities", "despawn_range_soft") => Some(1..=127),

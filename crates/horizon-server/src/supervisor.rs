@@ -352,6 +352,21 @@ pub fn run(dir: &Path) -> Result<(), String> {
                 None => return Err(error),
             },
         };
+        let _limits = match crate::limits::apply(
+            child.id(),
+            config.engine.memory_limit_mb,
+            config.engine.cpu_limit_percent,
+        ) {
+            Ok(guard) => guard,
+            Err(error) => {
+                note(
+                    &shared,
+                    "WARN",
+                    &format!("Could not apply engine resource limits: {error}"),
+                );
+                None
+            }
+        };
         {
             let mut state = shared.state.lock().unwrap();
             state.engine_pid = Some(child.id());
