@@ -69,6 +69,8 @@ generate_structures = true   # villages, temples, strongholds and the like in a 
 path = ""                    # the game program; empty: the one installed beside horizon-server
 resources = ""               # the prepared game files; empty: resources/ here, else the usual places
 restart_on_crash = true      # start the game again when it crashes
+memory_limit_mb = 0          # memory cap in MB (0: no cap; Linux cgroup v2)
+cpu_limit_percent = 0        # CPU cap in % of one core (0: no cap; 100 = one core)
 low_memory = false           # true: no transparent huge pages, ~60 MB less idle for ~1 % more tick time
 parallel_tick = false        # true: the tick shares its work among helper threads; "auto": it decides (docs/hosting.md)
 
@@ -550,6 +552,10 @@ pub struct Engine {
     pub path: String,
     pub resources: String,
     pub restart_on_crash: bool,
+    /// Memory cap in MiB for the engine, enforced through Linux cgroup v2; 0 is off.
+    pub memory_limit_mb: u64,
+    /// CPU cap as a percentage of one core, enforced through Linux cgroup v2; 0 is off.
+    pub cpu_limit_percent: u32,
     /// The game without transparent huge pages (docs/hosting.md): less memory, slightly slower ticks.
     pub low_memory: bool,
     /// The game's parallel tick phases (`HORIZON_PARALLEL_TICK=1`, or `auto` for the machine to decide),
@@ -877,6 +883,8 @@ impl Default for Engine {
             path: String::new(),
             resources: String::new(),
             restart_on_crash: true,
+            memory_limit_mb: 0,
+            cpu_limit_percent: 0,
             low_memory: false,
             parallel_tick: ParallelTick::Off,
         }
@@ -997,6 +1005,14 @@ impl Config {
             )
         })?;
         self.backups.interval()?;
+        if self.engine.memory_limit_mb != 0
+            && !(64..=1_048_576).contains(&self.engine.memory_limit_mb)
+        {
+            return Err("engine.memory_limit_mb must be 0 or between 64 and 1048576".into());
+        }
+        if self.engine.cpu_limit_percent > 100 {
+            return Err("engine.cpu_limit_percent must be from 0 to 100".into());
+        }
         self.panel.address()?;
         self.api.check()?;
         self.transfer.check()?;
@@ -1267,6 +1283,8 @@ pub fn render(config: &Config) -> String {
         ("engine", "path"),
         ("engine", "resources"),
         ("engine", "restart_on_crash"),
+        ("engine", "memory_limit_mb"),
+        ("engine", "cpu_limit_percent"),
         ("engine", "low_memory"),
         ("engine", "parallel_tick"),
         ("backups", "every"),

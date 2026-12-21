@@ -1,0 +1,184 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Horizon 控制面板</title>
+<link rel="stylesheet" href="/app.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<div class="bg" aria-hidden="true"></div>
+
+<main id="login" class="gate" hidden>
+  <form id="login-form" class="card gate-card">
+    <div class="brand-mark">H</div>
+    <h1>Horizon 控制面板</h1>
+    <p class="muted">登录后管理服务器、配置文件和资源限制</p>
+    <label>管理员账户
+      <input id="login-user" name="username" value="admin" autocomplete="username" required>
+    </label>
+    <label>密码
+      <input id="login-pass" name="password" type="password" autocomplete="current-password" required>
+    </label>
+    <button class="primary wide" type="submit">登录</button>
+    <p id="login-error" class="error" hidden></p>
+    <p class="hint">首次运行账户为 <code>admin</code> / <code>admin</code>，登录后必须修改密码。</p>
+    <p class="hint"><a href="/api/cert.pem">下载自签证书</a> · 浏览器首次访问需要信任证书</p>
+  </form>
+</main>
+
+<main id="change" class="gate" hidden>
+  <form id="change-form" class="card gate-card">
+    <div class="brand-mark">H</div>
+    <h1>修改管理员密码</h1>
+    <p class="muted">首次登录必须先设置新密码，之后才能使用控制面板。</p>
+    <label>当前密码
+      <input id="change-current" type="password" autocomplete="current-password" required>
+    </label>
+    <label>新密码（至少 8 个字符）
+      <input id="change-new" type="password" autocomplete="new-password" minlength="8" maxlength="128" required>
+    </label>
+    <label>确认新密码
+      <input id="change-confirm" type="password" autocomplete="new-password" minlength="8" maxlength="128" required>
+    </label>
+    <button class="primary wide" type="submit">保存新密码</button>
+    <p id="change-error" class="error" hidden></p>
+    <button id="change-logout" class="ghost wide" type="button">退出登录</button>
+  </form>
+</main>
+
+<div id="app" class="shell" hidden>
+  <aside class="sidebar">
+    <div class="brand"><span class="brand-mark small">H</span><span>Horizon <b>控制面板</b></span></div>
+    <nav id="nav" class="nav">
+      <button type="button" data-page="dashboard" class="active"><span>◈</span>仪表盘</button>
+      <button type="button" data-page="files"><span>▤</span>文件管理</button>
+      <button type="button" data-page="config"><span>✎</span>配置文件</button>
+      <button type="button" data-page="settings"><span>⚙</span>服务器设置</button>
+      <button type="button" data-page="logs"><span>≡</span>日志</button>
+    </nav>
+    <div class="sidebar-foot">
+      <div id="me-line" class="muted small"></div>
+      <a class="ghost-link" href="/api/cert.pem">下载面板证书</a>
+      <button id="logout" class="ghost wide" type="button">退出登录</button>
+    </div>
+  </aside>
+
+  <div class="content">
+    <header class="topbar">
+      <div>
+        <h1 id="page-title">仪表盘</h1>
+        <p id="page-lead" class="muted">服务器运行状态、资源使用和最近日志</p>
+      </div>
+      <div class="top-actions">
+        <span id="phase-pill" class="pill">未知</span>
+        <button id="start" class="primary" type="button">▶ 启动</button>
+        <button id="restart" class="ghost" type="button">↻ 重启</button>
+        <button id="stop" class="danger" type="button">■ 停止</button>
+      </div>
+    </header>
+
+    <section data-page="dashboard" class="page">
+      <div class="stats">
+        <article class="stat card"><span>运行状态</span><b id="s-phase">–</b><small id="s-uptime">–</small></article>
+        <article class="stat card"><span>TPS</span><b id="s-tps">–</b><small id="s-mspt">–</small></article>
+        <article class="stat card"><span>在线玩家</span><b id="s-players">–</b><small id="s-maxplayers">–</small></article>
+        <article class="stat card"><span>内存</span><b id="s-ram">–</b><small>RSS</small></article>
+        <article class="stat card"><span>CPU</span><b id="s-cpu">–</b><small>占单核百分比</small></article>
+        <article class="stat card"><span>崩溃次数</span><b id="s-crashes">–</b><small id="s-lastcrash">–</small></article>
+      </div>
+      <div class="grid-2">
+        <article class="card">
+          <header class="card-head"><h2>最近日志</h2><button id="dash-logs-refresh" class="ghost small" type="button">刷新</button></header>
+          <pre id="dash-logs" class="log">加载中…</pre>
+        </article>
+        <article class="card">
+          <header class="card-head"><h2>服务器信息</h2></header>
+          <dl class="facts">
+            <dt>服务器目录</dt><dd id="f-dir">–</dd>
+            <dt>面板监听</dt><dd id="f-bind">–</dd>
+            <dt>证书指纹</dt><dd id="f-cert" class="mono">–</dd>
+            <dt>当前任务</dt><dd id="f-job">空闲</dd>
+          </dl>
+          <p class="hint">内存/CPU 上限在“服务器设置”中配置，保存后重启服务器生效。</p>
+        </article>
+      </div>
+    </section>
+
+    <section data-page="files" class="page" hidden>
+      <article class="card">
+        <div class="toolbar">
+          <button id="files-up" class="ghost small" type="button">↑ 上一级</button>
+          <span id="files-path" class="path">/</span>
+          <button id="files-refresh" class="ghost small" type="button">刷新</button>
+          <button id="files-new" class="primary small" type="button">新建文件</button>
+        </div>
+        <div class="file-layout">
+          <div class="file-list" id="file-list"></div>
+          <div class="editor" id="editor" hidden>
+            <div class="editor-head">
+              <strong id="editor-path">–</strong>
+              <span id="editor-state" class="muted small"></span>
+              <button id="editor-save" class="primary small" type="button">保存</button>
+            </div>
+            <textarea id="editor-text" spellcheck="false" wrap="off"></textarea>
+          </div>
+        </div>
+      </article>
+    </section>
+
+    <section data-page="config" class="page" hidden>
+      <article class="card">
+        <header class="card-head">
+          <h2>server.toml</h2>
+          <div class="toolbar">
+            <button id="config-reload" class="ghost small" type="button">重新加载</button>
+            <button id="config-save" class="primary small" type="button">保存配置</button>
+          </div>
+        </header>
+        <p class="hint">直接编辑服务器主配置。保存后需要重启服务器生效；资源上限字段为 <code>engine.memory_limit_mb</code> 与 <code>engine.cpu_limit_percent</code>。</p>
+        <textarea id="config-text" class="code" spellcheck="false" wrap="off"></textarea>
+      </article>
+    </section>
+
+    <section data-page="settings" class="page" hidden>
+      <article class="card narrow">
+        <header class="card-head"><h2>引擎与自动重启</h2></header>
+        <form id="settings-form" class="settings">
+          <label class="check"><input id="set-restart" type="checkbox"> 崩溃后自动重启服务器</label>
+          <p class="hint">关闭后服务器崩溃将保持停止，控制面板仍会继续运行，方便你查看日志并手动启动。</p>
+          <hr>
+          <label class="check"><input id="set-memory-on" type="checkbox"> 启用内存上限</label>
+          <label>内存上限（MB）
+            <input id="set-memory" type="number" min="64" max="1048576" step="64" value="1024">
+          </label>
+          <p class="hint">通过 Linux cgroup v2 限制引擎内存；0 或关闭表示不限制。最低 64 MB，设置过低会触发引擎重启。</p>
+          <hr>
+          <label class="check"><input id="set-cpu-on" type="checkbox"> 启用 CPU 使用上限</label>
+          <label>CPU 上限（%，100 = 单核 100%）
+            <input id="set-cpu" type="number" min="1" max="100" step="1" value="50">
+          </label>
+          <p class="hint">通过 Linux cgroup v2 限制引擎 CPU 配额；关闭表示不限制。</p>
+          <div class="form-actions">
+            <button class="primary" type="submit">保存设置</button>
+            <span id="settings-state" class="muted small"></span>
+          </div>
+        </form>
+      </article>
+    </section>
+
+    <section data-page="logs" class="page" hidden>
+      <article class="card">
+        <div class="toolbar">
+          <button id="logs-refresh" class="ghost small" type="button">刷新</button>
+          <label class="inline">显示行数 <input id="logs-lines" type="number" min="10" max="2000" value="200"></label>
+        </div>
+        <pre id="logs-text" class="log tall">加载中…</pre>
+      </article>
+    </section>
+  </div>
+</div>
+
+<div id="toast" class="toast" hidden></div>

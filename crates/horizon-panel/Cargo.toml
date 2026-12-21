@@ -1,0 +1,20 @@
+[package]
+name = "horizon-panel"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "HTTPS control panel for a Horizon server: dashboard, files, config, resource limits and password login"
+
+[dependencies]
+argon2 = "0.5"
+base64 = "0.22"
+getrandom = "0.3"
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+
+[lints]
+workspace = true
