@@ -6,19 +6,28 @@
 //! level 2+) keep the WorldGuard-owner bypass.
 
 use mod_api::{
-    BreakBlockEvent, EntityPlaceEvent, Flow, HostSide, Identifier, InteractionResult, ServerHost,
-    ServerTickEvent, ServerTickPhase, Text, UseItemOnBlockEvent,
+    BreakBlockEvent, EntityPlaceEvent, ExplosionDetonateEvent, ExplosionStartEvent, Flow, HostSide,
+    Identifier, InteractionResult, ServerHost, ServerTickEvent, ServerTickPhase, Text,
+    UseItemOnBlockEvent,
 };
+use mod_api::text::TextStyle;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-const CITY_MIN_X: i32 = -305;
-const CITY_MAX_X: i32 = 195;
+fn styled(value: &str, color: &str, bold: bool) -> Text {
+    let mut style = TextStyle::default();
+    style.color = Some(color.to_string());
+    style.bold = Some(bold);
+    Text::literal(value).with_style(style)
+}
+
+const CITY_MIN_X: i32 = -355;
+const CITY_MAX_X: i32 = 245;
 const CITY_MIN_Y: i32 = -63;
 const CITY_MAX_Y: i32 = 319;
-const CITY_MIN_Z: i32 = -451;
-const CITY_MAX_Z: i32 = 49;
+const CITY_MIN_Z: i32 = -501;
+const CITY_MAX_Z: i32 = 99;
 
 fn in_city(x: i32, y: i32, z: i32) -> bool {
     (CITY_MIN_X..=CITY_MAX_X).contains(&x)
@@ -63,12 +72,12 @@ mod tests {
 
     #[test]
     fn imported_city_bounds_match_worldguard() {
-        assert!(in_city(-305, -63, -451));
-        assert!(in_city(195, 319, 49));
+        assert!(in_city(-355, -63, -501));
+        assert!(in_city(245, 319, 99));
         assert!(in_city(-54, 77, -201));
-        assert!(!in_city(-306, 77, -201));
+        assert!(!in_city(-356, 77, -201));
         assert!(!in_city(-54, 320, -201));
-        assert!(!in_city(196, 77, 0));
+        assert!(!in_city(246, 77, 0));
     }
 }
 
@@ -136,10 +145,36 @@ pub fn server_tick(host: &mut dyn ServerHost, event: &mut ServerTickEvent<'_>) {
         }
         last.insert(player.uuid(), now);
         drop(last);
-        if let Err(error) =
-            player.action_bar(host, Text::literal("主城保护区 · 使用 /rtp 或 /menu 传送"))
-        {
+        let message = styled("主城保护区", "gold", true)
+            .append(styled(" · 使用 ", "gray", false))
+            .append(styled("/rtp", "aqua", true))
+            .append(styled(" 或 ", "gray", false))
+            .append(styled("/menu", "aqua", true))
+            .append(styled(" 传送", "gray", false));
+        if let Err(error) = player.action_bar(host, message) {
             log::warn!("protection: action bar failed: {error}");
         }
     }
+}
+
+pub fn explosion_start(_host: &mut dyn ServerHost, event: &mut ExplosionStartEvent<'_>) -> Flow {
+    let explosion = event.explosion;
+    if explosion.dimension != "minecraft:overworld" {
+        return Flow::Continue;
+    }
+    let cx = explosion.center[0].floor() as i32;
+    let cy = explosion.center[1].floor() as i32;
+    let cz = explosion.center[2].floor() as i32;
+    if in_city(cx, cy, cz) {
+        event.cancelled = true;
+        return Flow::Cancel;
+    }
+    Flow::Continue
+}
+
+pub fn explosion_detonate(_host: &mut dyn ServerHost, event: &mut ExplosionDetonateEvent<'_>) {
+    if event.dimension != "minecraft:overworld" {
+        return;
+    }
+    event.blocks.retain(|pos| !in_city(pos[0], pos[1], pos[2]));
 }

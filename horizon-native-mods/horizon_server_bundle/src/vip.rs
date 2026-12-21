@@ -31,6 +31,10 @@ struct VipFile {
     vips: BTreeMap<String, u64>,
     #[serde(default)]
     colors: BTreeMap<String, String>,
+    #[serde(default)]
+    titles: BTreeMap<String, String>,
+    #[serde(default)]
+    title_enabled: BTreeMap<String, bool>,
 }
 
 #[derive(Debug, Default)]
@@ -240,6 +244,7 @@ pub fn register_commands(event: &mut mod_api::RegisterCommandsEvent<'_>) {
     event.commands.extend([
         Command::new("color <color:word>"),
         Command::new("prefix <color:word>"),
+        Command::new("vtitle <title:word>"),
         Command::op("vip <player:word> <days:integer>", 2),
         Command::op("vip remove <player:word>", 2),
     ]);
@@ -259,13 +264,41 @@ pub fn registered_player_command(
     let Some(root) = parts.first().copied() else {
         return Flow::Continue;
     };
-    if !matches!(root, "color" | "prefix" | "vip") {
+    if !matches!(root, "color" | "prefix" | "vtitle" | "vip") {
         return Flow::Continue;
     }
     event.cancelled = true;
     let player = event.player;
     if !auth::is_authenticated(auth, player.uuid()) {
         let _ = player.tell(host, Text::literal("请先登录后再使用该命令。"));
+        return Flow::Cancel;
+    }
+    if root == "vtitle" {
+        let name = player.name(host).unwrap_or_default();
+        if parts.len() == 2 && (parts[1].eq_ignore_ascii_case("off") || parts[1].eq_ignore_ascii_case("on")) {
+            let want = parts[1].eq_ignore_ascii_case("on");
+            match set_title_enabled(state, host, &name, want) {
+                Ok(()) => {
+                    let _ = player.tell(host, Text::literal(if want { "头衔已启用。" } else { "头衔已关闭。" }));
+                }
+                Err(error) => {
+                    let _ = player.tell(host, Text::literal(error));
+                }
+            }
+            return Flow::Cancel;
+        }
+        if parts.len() != 2 {
+            let _ = player.tell(host, Text::literal("用法：/vtitle <头衔，最多5个字> | /vtitle on | /vtitle off"));
+            return Flow::Cancel;
+        }
+        match set_title(state, host, &name, parts[1]) {
+            Ok(title) => {
+                let _ = player.tell(host, Text::literal(format!("头衔已设置为 [{title}] 并启用。")));
+            }
+            Err(error) => {
+                let _ = player.tell(host, Text::literal(error));
+            }
+        }
         return Flow::Cancel;
     }
     if root == "color" || root == "prefix" {
@@ -353,5 +386,124 @@ pub fn server_chat(
     let color = color_for(&state, event.username);
     let mut style = TextStyle::default();
     style.color = Some(color);
-    *event.message = (*event.message).clone().with_style(style);
+    let original = (*event.message).clone();
+    let colored = original.with_style(style);
+    if let Some(title) = active_title(&state, event.username) {
+        let mut title_style = TextStyle::default();
+        title_style.color = Some("#FFD166".to_string());
+        title_style.bold = Some(true);
+        let prefix = Text::literal(format!("[{title}] ")).with_style(title_style);
+        *event.message = prefix.append(colored);
+    } else {
+        *event.message = colored;
+    }
+}
+
+fn active_vip(state: &VipState, name: &str) -> bool {
+    state
+        .file
+        .as_ref()
+        .and_then(|file| file.vips.get(&normalize(name)))
+        .is_some_and(|expires| *expires > now())
+}
+
+fn active_title(state: &VipState, name: &str) -> Option<String> {
+    if !active_vip(state, name) {
+        return None;
+    }
+    let file = state.file.as_ref()?;
+    let key = normalize(name);
+    if file.title_enabled.get(&key) == Some(&false) {
+        return None;
+    }
+    Some(file.titles.get(&key).cloned().unwrap_or_else(|| "VIP".to_string()))
+}
+
+pub fn set_title(
+    state: &Mutex<VipState>,
+    host: &mut dyn ServerHost,
+    name: &str,
+    title: &str,
+) -> Result<String, String> {
+    let title = title.trim();
+    if title.is_empty() || title.chars().count() > 5 {
+        return Err("头衔长度必须为 1～5 个字。".to_string());
+    }
+    if title.chars().any(|ch| ch == '§' || ch == '\n' || ch == '\r') {
+        return Err("头衔不能包含控制字符。".to_string());
+    }
+    let mut state = lock(state);
+    ensure(&mut state, host);
+    if let Some(error) = &state.load_error {
+        return Err(error.clone());
+    }
+    if !active_vip(&state, name) {
+        return Err("只有 VIP 玩家可以设置头衔。".to_string());
+    }
+    let Some(file) = state.file.as_mut() else {
+        return Err("VIP 配置未加载".to_string());
+    };
+    let key = normalize(name);
+    file.titles.insert(key.clone(), title.to_string());
+    file.title_enabled.insert(key, true);
+    save(&mut state, host)?;
+    Ok(title.to_string())
+}
+
+pub fn set_title_enabled(
+    state: &Mutex<VipState>,
+    host: &mut dyn ServerHost,
+    name: &str,
+    enabled: bool,
+) -> Result<(), String> {
+    let mut state = lock(state);
+    ensure(&mut state, host);
+    if let Some(error) = &state.load_error {
+        return Err(error.clone());
+    }
+    if !active_vip(&state, name) {
+        return Err("只有 VIP 玩家可以使用头衔。".to_string());
+    }
+    let Some(file) = state.file.as_mut() else {
+        return Err("VIP 配置未加载".to_string());
+    };
+    file.title_enabled.insert(normalize(name), enabled);
+    save(&mut state, host)
+}
+
+pub fn toggle_title(
+    state: &Mutex<VipState>,
+    host: &mut dyn ServerHost,
+    name: &str,
+) -> Result<bool, String> {
+    let mut state = lock(state);
+    ensure(&mut state, host);
+    if let Some(error) = &state.load_error {
+        return Err(error.clone());
+    }
+    if !active_vip(&state, name) {
+        return Err("只有 VIP 玩家可以使用头衔。".to_string());
+    }
+    let current = active_title(&state, name).is_some();
+    let next = !current;
+    if let Some(file) = state.file.as_mut() {
+        file.title_enabled.insert(normalize(name), next);
+    }
+    save(&mut state, host)?;
+    Ok(next)
+}
+
+/// Tab-list display name with the player's enabled VIP title, or the plain
+/// name when the player is not an active VIP.
+pub fn tab_display_name(
+    state: &Mutex<VipState>,
+    host: &mut dyn ServerHost,
+    name: &str,
+) -> String {
+    let mut state = lock(state);
+    ensure(&mut state, host);
+    match active_title(&state, name) {
+        Some(title) => format!("[{title}] {name}"),
+        None => name.to_string(),
+    }
 }

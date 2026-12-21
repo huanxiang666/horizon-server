@@ -710,6 +710,10 @@ pub fn player_logged_in(
         restore_abilities(host, player, old.saved_abilities);
         state = lock(auth);
     }
+    let previous_ip = state
+        .accounts
+        .as_ref()
+        .and_then(|accounts| accounts.auto_login_ips.get(&key).cloned());
     let auto_login = state.accounts.as_ref().is_some_and(|accounts| {
         accounts.accounts.contains_key(&key)
             && accounts
@@ -717,6 +721,9 @@ pub fn player_logged_in(
                 .get(&key)
                 .is_some_and(|ip| ip == &real_ip)
     });
+    let ip_changed = previous_ip
+        .as_ref()
+        .is_some_and(|ip| ip != &real_ip);
     if auto_login {
         if let Some(old) = state.sessions.remove(&event.player) {
             drop(state);
@@ -806,7 +813,7 @@ pub fn player_logged_in(
             saved_abilities,
             captcha_failures: 0,
             password_failures: 0,
-            real_ip,
+            real_ip: real_ip.clone(),
             username: event.name.to_string(),
         },
     );
@@ -815,6 +822,14 @@ pub fn player_logged_in(
 
     lock_unauthenticated(host, player);
     let _ = teleport_to_spawn(host, player);
+
+    if ip_changed {
+        send(
+            player,
+            host,
+            format!("检测到登录 IP 变化（之前 {}，当前 {}），请重新验证验证码和密码。", previous_ip.unwrap_or_default(), real_ip),
+        );
+    }
 
     if let Some(error) = load_error {
         send(

@@ -1,10 +1,10 @@
 //! Right-side scoreboard: server name, latency, memory, TPS and coins.
 
-use crate::economy::{self, EconomyState};
+use crate::economy::EconomyState;
 use mod_api::text::TextStyle;
 use mod_api::{
     ConfigFileError, ConfigPath, ServerHost, ServerTickEvent, ServerTickPhase, Sidebar,
-    SidebarLine, Text,
+    Text,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Mutex;
@@ -128,13 +128,14 @@ pub fn set_server_name(
 pub fn tick(
     scoreboard: &Mutex<ScoreboardState>,
     economy_state: &Mutex<EconomyState>,
+    vip_state: &Mutex<crate::vip::VipState>,
     host: &mut dyn ServerHost,
     event: &mut ServerTickEvent<'_>,
 ) {
     if !matches!(event.phase, ServerTickPhase::ServerTickEnd { .. }) {
         return;
     }
-    let (should_emit, tps, server_name) = {
+    let should_emit = {
         let mut state = lock(scoreboard);
         state.ticks += 1;
         let now = Instant::now();
@@ -148,61 +149,31 @@ pub fn tick(
         if emit {
             state.last_emit = now;
         }
-        (emit, state.tps, current_server_name(&mut state, host))
+        emit
     };
     if !should_emit {
         return;
     }
-    let balances = economy::snapshot(economy_state, host);
-    let start = economy::start_balance(economy_state, host);
-    let memory = memory_mb();
     let players = host.players().server_players();
-    let online = players.len();
     for player in players {
         let Some(player_name) = player.name(host) else {
             continue;
         };
-        let latency = player.latency(host).unwrap_or(0);
-        let balance = economy::display_balance(&balances, start, &player_name);
-        let sidebar = Sidebar::new(
-            styled(server_name.clone(), "gold"),
-            vec![
-                SidebarLine::new(styled("────────────────", "dark_gray"), None),
-                SidebarLine::new(styled(format!("◆ 玩家 {player_name}"), "white"), None),
-                SidebarLine::new(styled(format!("◆ 延迟 {latency} ms"), "aqua"), None),
-                SidebarLine::new(styled(format!("◆ 金币 {balance}"), "gold"), None),
-                SidebarLine::new(styled(format!("◆ 内存 {memory} MB"), "green"), None),
-                SidebarLine::new(styled(format!("◆ TPS {tps:.1}"), "yellow"), None),
-                SidebarLine::new(styled(format!("◆ 在线 {online}/20"), "light_purple"), None),
-                SidebarLine::new(styled("────────────────", "dark_gray"), None),
-                SidebarLine::new(styled("花式生存 · 双平台互通", "gray"), None),
-            ],
-        );
-        let header = styled("花式生存 · Horizon", "gold")
-            .append(Text::literal("\n"))
-            .append(styled("Java / 基岩互通", "aqua"));
-        let footer = styled(format!("延迟 {latency} ms  |  金币 {balance}"), "gray")
-            .append(Text::literal("\n"))
-            .append(styled(
-                format!("在线 {online} 人  |  QQ群 661473263"),
-                "gray",
-            ));
+        let sidebar = Sidebar::new(styled("G8.WORK", "gold"), Vec::new());
+        let header = styled("G8.WORK", "gold");
+        let footer = styled("G8.WORK", "gray");
         if let Err(error) = player.tab_list(host, &header, &footer) {
-            log::warn!(
-                "scoreboard: could not set tab list for {}: {error}",
-                player.uuid()
-            );
+            log::warn!("scoreboard: could not set tab list for {}: {error}", player.uuid());
         }
-        if let Err(error) = player.set_list_name(host, Some(styled(player_name.clone(), "white"))) {
-            log::warn!(
-                "scoreboard: could not set tab name for {}: {error}",
-                player.uuid()
-            );
+        let shown = crate::vip::tab_display_name(vip_state, host, &player_name);
+        if let Err(error) = player.set_list_name(host, Some(styled(shown, "white"))) {
+            log::warn!("scoreboard: could not set tab name for {}: {error}", player.uuid());
         }
         if let Err(error) = player.set_sidebar(host, Some(sidebar)) {
             log::warn!("scoreboard: could not update {}: {error}", player.uuid());
         }
     }
+    let _ = (economy_state, host);
 }
 
 #[cfg(test)]
