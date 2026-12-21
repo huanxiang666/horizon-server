@@ -7,8 +7,8 @@ use crate::essentials::{self, EssentialsState};
 use mod_api::text::TextStyle;
 use mod_api::{
     Command, Flow, HostSide, Identifier, InteractionResult, ItemStack, MenuClickedEvent,
-    MenuClosedEvent, MenuReplace, PlayerRef, RegisteredPlayerCommandEvent, ServerHost, Text,
-    UseItemOnBlockEvent,
+    MenuClosedEvent, MenuReplace, PlayerArmSwingEvent, PlayerRef, RegisteredPlayerCommandEvent,
+    RightClickItemEvent, RightClickBlockEvent, ServerHost, Text, UseItemOnBlockEvent,
 };
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -157,11 +157,12 @@ fn open_menu(
     items[17] = item(
         host,
         "minecraft:glow_ink_sac",
-        "会员聊天前缀",
+        "会员颜色 / 头衔",
         "gold",
         &[
-            "/prefix <颜色> 设置前缀",
-            "可选 gold/aqua/red/green/blue/purple",
+            "左键本项：切换聊天颜色",
+            "/vtitle <头衔> 最多5个字",
+            "/vtitle off 关闭头衔 默认VIP",
         ],
     );
     items[18] = item(
@@ -224,6 +225,20 @@ fn open_menu(
             "/claim 创建 / 续期",
             "/claim add/remove 同伙",
         ],
+    );
+    items[31] = item(
+        host,
+        "minecraft:name_tag",
+        "头衔开关",
+        "aqua",
+        &["VIP 默认头衔：VIP（最多5字）", "点击启用 / 关闭自己的头衔", "/vtitle <头衔> 自定义"],
+    );
+    items[32] = item(
+        host,
+        "minecraft:map",
+        "领地信息",
+        "yellow",
+        &["查看领地范围、到期时间、同伙", "续期后显示最新到期时间", "点击查看"],
     );
     items[28] = item(
         host,
@@ -375,6 +390,25 @@ fn click(
         28 => crate::claims::open_member_menu(claims_state, host, player, true),
         29 => crate::claims::open_member_menu(claims_state, host, player, false),
         30 => crate::claims::menu_claim_renew(claims_state, host, player),
+        32 => crate::claims::menu_claim_info(claims_state, host, player),
+        31 => {
+            let name = player.name(host).unwrap_or_default();
+            match crate::vip::toggle_title(vip_state, host, &name) {
+                Ok(on) => {
+                    let _ = player.tell(
+                        host,
+                        styled(
+                            if on { "头衔已启用。" } else { "头衔已关闭。" },
+                            if on { "green" } else { "yellow" },
+                            false,
+                        ),
+                    );
+                }
+                Err(error) => {
+                    let _ = player.tell(host, styled(&error, "red", false));
+                }
+            }
+        }
         _ => {}
     }
     let _ = auth;
@@ -389,6 +423,76 @@ pub fn use_item_on_block(
     let HostSide::Server(host) = host else {
         return Flow::Continue;
     };
+    let Some(stack) = event.click.stack else {
+        return Flow::Continue;
+    };
+    if stack.display_name_plain(host).as_deref() != Some(CLOCK_NAME) {
+        return Flow::Continue;
+    }
+    let Some(player) = host.player(event.click.player) else {
+        return Flow::Continue;
+    };
+    open_menu(state, auth, host, player);
+    event.cancelled = true;
+    *event.cancellation_result = InteractionResult::SuccessServer;
+    Flow::Cancel
+}
+
+fn held_clock(host: &dyn ServerHost, player: PlayerRef) -> bool {
+    let Some(selected) = player.selected_slot(host) else {
+        return false;
+    };
+    let Some(slots) = player.inventory_slots(host) else {
+        return false;
+    };
+    slots.into_iter().any(|(slot, stack)| {
+        slot as usize == selected
+            && stack.display_name_plain(host).as_deref() == Some(CLOCK_NAME)
+    })
+}
+
+pub fn right_click_item(
+    state: &Mutex<MenuState>,
+    auth: &Mutex<AuthState>,
+    host: HostSide<'_>,
+    event: &mut RightClickItemEvent<'_>,
+) -> Flow {
+    let HostSide::Server(host) = host else {
+        return Flow::Continue;
+    };
+    if event.click.stack.display_name_plain(host).as_deref() != Some(CLOCK_NAME) {
+        return Flow::Continue;
+    }
+    let Some(player) = host.player(event.click.player) else {
+        return Flow::Continue;
+    };
+    open_menu(state, auth, host, player);
+    event.cancelled = true;
+    *event.cancellation_result = InteractionResult::SuccessServer;
+    Flow::Cancel
+}
+
+pub fn player_arm_swing(
+    state: &Mutex<MenuState>,
+    auth: &Mutex<AuthState>,
+    host: &mut dyn ServerHost,
+    event: &mut PlayerArmSwingEvent<'_>,
+) {
+    let Some(player) = host.player(event.player) else {
+        return;
+    };
+    if !held_clock(host, player) {
+        return;
+    }
+    open_menu(state, auth, host, player);
+}
+
+pub fn right_click_block(
+    state: &Mutex<MenuState>,
+    auth: &Mutex<AuthState>,
+    host: &mut dyn ServerHost,
+    event: &mut RightClickBlockEvent<'_>,
+) -> Flow {
     let Some(stack) = event.click.stack else {
         return Flow::Continue;
     };

@@ -16,12 +16,13 @@ mod vip;
 
 use mod_api::__private::native::BuiltMod;
 use mod_api::{
-    AttackEntityEvent, BreakBlockEvent, EntityInteractEvent, EntityPlaceEvent, Flow, Hooks,
+    AttackEntityEvent, BreakBlockEvent, EntityInteractEvent, EntityPlaceEvent, ExplosionDetonateEvent,
+    ExplosionStartEvent, Flow, Hooks,
     HostSide, InteractionResult, LeftClickBlockEvent, MenuClickedEvent, MenuClosedEvent,
-    PlayerCommandEvent, PlayerHandshakeEvent, PlayerLeavingEvent, PlayerLoggedInEvent,
-    PlayerLoggedOutEvent, PlayerMoveEvent, PlayerSwitchHotbarSlotPreEvent, RegisterCommandsEvent,
-    RegisteredPlayerCommandEvent, RightClickBlockEvent, ServerChatEvent, ServerHost,
-    ServerTickEvent, Side, UseItemOnBlockEvent,
+    PlayerArmSwingEvent, PlayerCommandEvent, PlayerHandshakeEvent, PlayerLeavingEvent,
+    PlayerLoggedInEvent, PlayerLoggedOutEvent, PlayerMoveEvent, PlayerSwitchHotbarSlotPreEvent,
+    RegisterCommandsEvent, RegisteredPlayerCommandEvent, RightClickBlockEvent,
+    RightClickItemEvent, ServerChatEvent, ServerHost, ServerTickEvent, Side, UseItemOnBlockEvent,
 };
 use mod_api::{BroadcastMessageEvent, Host};
 use std::sync::Mutex;
@@ -84,7 +85,7 @@ impl Hooks for ServerBundle {
         claims::server_tick(&self.claims, host, event);
         gwork::server_tick(&self.gwork, host, event);
         protection::server_tick(host, event);
-        scoreboard::tick(&self.scoreboard, &self.economy, host, event);
+        scoreboard::tick(&self.scoreboard, &self.economy, &self.vip, host, event);
     }
 
     fn player_move(&self, host: &mut dyn ServerHost, event: &mut PlayerMoveEvent) -> Flow {
@@ -185,16 +186,58 @@ impl Hooks for ServerBundle {
         claims::entity_place(&self.claims, host, event)
     }
 
+    fn explosion_start(
+        &self,
+        host: &mut dyn ServerHost,
+        event: &mut ExplosionStartEvent<'_>,
+    ) -> Flow {
+        let flow = protection::explosion_start(host, event);
+        if matches!(flow, Flow::Cancel) {
+            return flow;
+        }
+        claims::explosion_start(&self.claims, host, event)
+    }
+
+    fn explosion_detonate(
+        &self,
+        host: &mut dyn ServerHost,
+        event: &mut ExplosionDetonateEvent<'_>,
+    ) {
+        protection::explosion_detonate(host, event);
+        claims::explosion_detonate(&self.claims, host, event);
+    }
+
     fn attack_entity(&self, host: &mut dyn ServerHost, event: &mut AttackEntityEvent<'_>) -> Flow {
         auth::attack_entity(&self.auth, host, event)
     }
 
-    fn right_click_block(&self, host: HostSide<'_>, event: &mut RightClickBlockEvent<'_>) -> Flow {
+    fn right_click_block(&self, mut host: HostSide<'_>, event: &mut RightClickBlockEvent<'_>) -> Flow {
         let flow = auth::right_click_block(&self.auth, event);
         if matches!(flow, Flow::Cancel) {
             return flow;
         }
-        shop::right_click_block(&self.shop, &self.economy, host, event)
+        let flow = shop::right_click_block(&self.shop, &self.economy, host.reborrow(), event);
+        if matches!(flow, Flow::Cancel) {
+            return flow;
+        }
+        let HostSide::Server(server) = host else { return Flow::Continue };
+        menu::right_click_block(&self.menu, &self.auth, server, event)
+    }
+
+    fn right_click_item(
+        &self,
+        host: HostSide<'_>,
+        event: &mut RightClickItemEvent<'_>,
+    ) -> Flow {
+        menu::right_click_item(&self.menu, &self.auth, host, event)
+    }
+
+    fn player_arm_swing(
+        &self,
+        host: &mut dyn ServerHost,
+        event: &mut PlayerArmSwingEvent<'_>,
+    ) {
+        menu::player_arm_swing(&self.menu, &self.auth, host, event);
     }
 
     fn use_item_on_block(

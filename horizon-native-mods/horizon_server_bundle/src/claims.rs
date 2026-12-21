@@ -4,10 +4,11 @@
 
 use crate::auth::{self, AuthState};
 use mod_api::{
-    BreakBlockEvent, Command, ConfigFileError, ConfigPath, EntityPlaceEvent, Flow,
-    MenuClickedEvent, MenuClosedEvent, MenuReplace, PlayerRef, RegisteredPlayerCommandEvent,
-    ServerHost, ServerTickEvent, ServerTickPhase, Text,
+    BreakBlockEvent, Command, ConfigFileError, ConfigPath, EntityPlaceEvent, ExplosionDetonateEvent,
+    ExplosionStartEvent, Flow, MenuClickedEvent, MenuClosedEvent, MenuReplace, PlayerRef,
+    RegisteredPlayerCommandEvent, ServerHost, ServerTickEvent, ServerTickPhase, Text,
 };
+use mod_api::text::TextStyle;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
@@ -88,6 +89,38 @@ fn now() -> u64 {
         .unwrap_or(0)
 }
 
+fn format_utc(seconds: u64) -> String {
+    let days = (seconds / 86_400) as i64;
+    let rem = seconds % 86_400;
+    let (year, month, day) = civil_from_days(days);
+    format!("{year:04}-{month:02}-{day:02} {:02}:{:02} UTC", rem / 3600, (rem % 3600) / 60)
+}
+
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    (y + if m <= 2 { 1 } else { 0 }, m as u32, d as u32)
+}
+
+fn expiry_text(claim: &Claim) -> String {
+    let left = claim.expires_at.saturating_sub(now());
+    format!("到期时间 {}（剩余约 {} 天）", format_utc(claim.expires_at), left / 86_400)
+}
+
+fn styled(value: &str, color: &str, bold: bool) -> Text {
+    let mut style = TextStyle::default();
+    style.color = Some(color.to_string());
+    style.bold = Some(bold);
+    Text::literal(value).with_style(style)
+}
+
 fn normalize(name: &str) -> String {
     name.to_ascii_lowercase()
 }
@@ -141,7 +174,8 @@ fn save(state: &mut ClaimState, host: &mut dyn ServerHost) -> Result<(), String>
 }
 
 fn tell(player: PlayerRef, host: &mut dyn ServerHost, message: impl Into<String>) {
-    if let Err(error) = player.tell(host, Text::literal(message)) {
+    let text = styled("【领地】", "gold", true).append(styled(&message.into(), "aqua", false));
+    if let Err(error) = player.tell(host, text) {
         log::warn!("claims: message failed: {error}");
     }
 }
@@ -197,15 +231,32 @@ fn create_or_renew(state: &Mutex<ClaimState>, host: &mut dyn ServerHost, player:
         existing.expires_at = expires;
         existing.home = pos;
         let id = existing.id;
+        let expiry = expiry_text(existing);
         if let Err(error) = save(&mut state, host) {
             tell(player, host, error);
             return;
         }
-        tell(player, host, format!("领地 #{id} 已续期 30 天。"));
+        tell(player, host, format!("领地 #{id} 已续期 30 天，{expiry}。"));
         return;
     }
     let min_x = pos[0].floor() as i32 - CLAIM_HALF as i32;
     let min_z = pos[2].floor() as i32 - CLAIM_HALF as i32;
+    let dimension = player
+        .dimension(host)
+        .map(|value| value.to_string())
+        .unwrap_or_else(|| "minecraft:overworld".to_string());
+    let overlaps = file.claims.iter().any(|claim| {
+        claim.dimension == dimension
+            && claim.expires_at > now()
+            && claim.min_x <= min_x + 49
+            && claim.max_x >= min_x
+            && claim.min_z <= min_z + 49
+            && claim.max_z >= min_z
+    });
+    if overlaps {
+        tell(player, host, "这里与其他玩家的领地重叠，请换一个位置圈地。");
+        return;
+    }
     let claim = Claim {
         id: file.next_id,
         owner_uuid: owner,
@@ -409,18 +460,17 @@ fn info(state: &Mutex<ClaimState>, host: &mut dyn ServerHost, player: PlayerRef)
     });
     match claim {
         Some(claim) => {
-            let days = claim.expires_at.saturating_sub(now()) / 86_400;
-            tell(
+                    tell(
                 player,
                 host,
                 format!(
-                    "领地 #{}：X {}..{} Z {}..{}，剩余约 {} 天，同伙：{}",
+                    "领地 #{}：X {}..{} Z {}..{}，{}，同伙：{}",
                     claim.id,
                     claim.min_x,
                     claim.max_x,
                     claim.min_z,
                     claim.max_z,
-                    days,
+                    expiry_text(claim),
                     if claim.members.is_empty() {
                         "无".to_string()
                     } else {
@@ -502,6 +552,10 @@ pub fn menu_claim_create(state: &Mutex<ClaimState>, host: &mut dyn ServerHost, p
     create_or_renew(state, host, player);
 }
 
+pub fn menu_claim_info(state: &Mutex<ClaimState>, host: &mut dyn ServerHost, player: PlayerRef) {
+    info(state, host, player);
+}
+
 pub fn menu_claim_renew(state: &Mutex<ClaimState>, host: &mut dyn ServerHost, player: PlayerRef) {
     let name = player.name(host).unwrap_or_default();
     let mut state = lock(state);
@@ -516,11 +570,12 @@ pub fn menu_claim_renew(state: &Mutex<ClaimState>, host: &mut dyn ServerHost, pl
         return;
     };
     claim.expires_at = claim.expires_at.max(now()) + CLAIM_TIME;
+    let expiry = expiry_text(claim);
     if let Err(error) = save(&mut state, host) {
         tell(player, host, error);
         return;
     }
-    tell(player, host, "领地已续期 30 天。");
+    tell(player, host, format!("领地已续期 30 天，{expiry}。"));
 }
 
 pub fn open_member_menu(
@@ -579,6 +634,24 @@ pub fn open_member_menu(
         Ok(None) => tell(player, host, "菜单打开失败。"),
         Err(error) => log::warn!("claims: menu open failed: {error:?}"),
     }
+}
+
+pub fn claim_bounds_for_owner(
+    state: &Mutex<ClaimState>,
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+) -> Option<(i32, i32, i32, i32)> {
+    let name = player.name(host).unwrap_or_default();
+    let dimension = player.dimension(host).map(|value| value.to_string()).unwrap_or_default();
+    let mut state = lock(state);
+    ensure(&mut state, host);
+    let file = state.file.as_ref()?;
+    file.claims
+        .iter()
+        .find(|claim| {
+            claim.is_owner(&name) && claim.dimension == dimension && claim.expires_at > now()
+        })
+        .map(|claim| (claim.min_x, claim.max_x, claim.min_z, claim.max_z))
 }
 
 pub fn menu_clicked(
@@ -742,9 +815,60 @@ pub fn server_tick(
             } else {
                 format!("进入 {} 的领地 · 请勿破坏", claim.owner_name)
             };
-            if let Err(error) = player.action_bar(host, Text::literal(message)) {
+            let text = styled("【领地】", "gold", true).append(styled(&message, "aqua", false));
+            if let Err(error) = player.action_bar(host, text) {
                 log::warn!("claims: action bar failed: {error}");
             }
         }
     }
+}
+
+pub fn explosion_start(
+    state: &Mutex<ClaimState>,
+    host: &mut dyn ServerHost,
+    event: &mut ExplosionStartEvent<'_>,
+) -> Flow {
+    let dimension = event.explosion.dimension.to_string();
+    let cx = event.explosion.center[0];
+    let cz = event.explosion.center[2];
+    let mut state = lock(state);
+    ensure(&mut state, host);
+    let protected = state.file.as_ref().is_some_and(|file| {
+        file.claims.iter().any(|claim| {
+            claim.dimension == dimension
+                && claim.expires_at > now()
+                && claim.contains(cx, cz)
+        })
+    });
+    if protected {
+        event.cancelled = true;
+        return Flow::Cancel;
+    }
+    Flow::Continue
+}
+
+pub fn explosion_detonate(
+    state: &Mutex<ClaimState>,
+    host: &mut dyn ServerHost,
+    event: &mut ExplosionDetonateEvent<'_>,
+) {
+    let dimension = event.dimension.to_string();
+    let mut state = lock(state);
+    ensure(&mut state, host);
+    let claims: Vec<(i32, i32, i32, i32)> = state
+        .file
+        .as_ref()
+        .map(|file| {
+            file.claims
+                .iter()
+                .filter(|claim| claim.dimension == dimension && claim.expires_at > now())
+                .map(|claim| (claim.min_x, claim.max_x, claim.min_z, claim.max_z))
+                .collect()
+        })
+        .unwrap_or_default();
+    event.blocks.retain(|pos| {
+        !claims.iter().any(|(min_x, max_x, min_z, max_z)| {
+            pos[0] >= *min_x && pos[0] <= *max_x && pos[2] >= *min_z && pos[2] <= *max_z
+        })
+    });
 }

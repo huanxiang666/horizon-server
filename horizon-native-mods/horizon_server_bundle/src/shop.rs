@@ -1,5 +1,5 @@
-//! Native chest shops. A player creates a shop on a chest they are looking at
-//! inside their own claim; buyers right-click the chest to buy one item.
+//! Native chest shops: a sign above a chest shows the item and price, an
+//! item display floats above the sign, and buyers right-click the chest.
 //! Stock is the chest's own container, so no duplicate item source exists.
 
 use crate::claims::{self, ClaimState};
@@ -15,6 +15,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const SHOP_FILE: &str = "shops.json";
 const REACH: f64 = 5.0;
+const MAX_SHOPS_PER_CLAIM: usize = 8;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Shop {
@@ -116,8 +117,112 @@ fn first_item(host: &mut dyn ServerHost, level: mod_api::LevelRef, pos: [i32; 3]
     None
 }
 
+fn stock_count(host: &mut dyn ServerHost, level: mod_api::LevelRef, pos: [i32; 3], item: &str) -> u32 {
+    let Some(cap) = level.capability(host, &ITEMS, pos, None) else {
+        return 0;
+    };
+    let size = cap.size(host);
+    let mut total = 0u32;
+    for index in 0..size {
+        let Some(resource) = cap.resource(host, index) else { continue };
+        if resource.as_stack().item().id(host) == item {
+            total = total.saturating_add(cap.amount(host, index));
+        }
+    }
+    total
+}
+
+fn nbt_string(value: &str) -> String {
+    format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+fn sign_nbt(shop: &Shop, stock: Option<u32>) -> String {
+    let item = shop.item.strip_prefix("minecraft:").unwrap_or(&shop.item);
+    let line1 = serde_json::json!({"text": "箱子商店", "color": "gold", "bold": true}).to_string();
+    let line2 = serde_json::json!({"text": item, "color": "aqua"}).to_string();
+    let line3 = serde_json::json!({"text": format!("{} 金币", shop.price), "color": "yellow"}).to_string();
+    let line4 = match stock {
+        Some(0) => serde_json::json!({"text": "已售罄", "color": "red"}).to_string(),
+        Some(count) => serde_json::json!({"text": format!("库存 {}", count), "color": "green"}).to_string(),
+        None => serde_json::json!({"text": shop.owner_name.clone(), "color": "gray"}).to_string(),
+    };
+    format!(
+        "{{front_text:{{messages:[{},{},{},{}]}}}}",
+        nbt_string(&line1),
+        nbt_string(&line2),
+        nbt_string(&line3),
+        nbt_string(&line4)
+    )
+}
+
+fn refresh_sign(host: &mut dyn ServerHost, level: mod_api::LevelRef, shop: &Shop) {
+    let stock = stock_count(host, level, shop.pos, &shop.item);
+    let sign_pos = [shop.pos[0], shop.pos[1] + 1, shop.pos[2]];
+    let Some(id) = chest_id(host, level, sign_pos) else { return };
+    if !id.contains("sign") {
+        return;
+    }
+    let nbt = sign_nbt(shop, Some(stock));
+    let command = format!(
+        "data merge block {} {} {} {}",
+        sign_pos[0], sign_pos[1], sign_pos[2], nbt
+    );
+    if !host.commands().run_command(&command) {
+        log::warn!("shop: could not refresh sign for shop #{}", shop.id);
+    }
+}
+
+fn place_visuals(host: &mut dyn ServerHost, level: mod_api::LevelRef, shop: &Shop) -> bool {
+    let sign_pos = [shop.pos[0], shop.pos[1] + 1, shop.pos[2]];
+    let Some(above) = chest_id(host, level, sign_pos) else { return false };
+    if !matches!(above.as_str(), "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air") {
+        return false;
+    }
+    let sign_cmd = format!(
+        "setblock {} {} {} minecraft:oak_sign[rotation=0] replace",
+        sign_pos[0], sign_pos[1], sign_pos[2]
+    );
+    if !host.commands().run_command(&sign_cmd) {
+        return false;
+    }
+    let nbt = sign_nbt(shop, None);
+    let merge_cmd = format!(
+        "data merge block {} {} {} {}",
+        sign_pos[0], sign_pos[1], sign_pos[2], nbt
+    );
+    if !host.commands().run_command(&merge_cmd) {
+        log::warn!("shop: sign text failed for shop #{}", shop.id);
+    }
+    let display_cmd = format!(
+        "summon minecraft:item_display {:.2} {:.2} {:.2} {{Tags:[\"hs_shop_{}\"],item:{{id:\"{}\",count:1}},transformation:{{scale:[0.65f,0.65f,0.65f]}},billboard:\"center\"}}",
+        f64::from(shop.pos[0]) + 0.5,
+        f64::from(shop.pos[1]) + 2.25,
+        f64::from(shop.pos[2]) + 0.5,
+        shop.id,
+        shop.item
+    );
+    if !host.commands().run_command(&display_cmd) {
+        log::warn!("shop: item display failed for shop #{}", shop.id);
+    }
+    refresh_sign(host, level, shop);
+    true
+}
+
+fn remove_visuals(host: &mut dyn ServerHost, level: mod_api::LevelRef, shop: &Shop) {
+    let sign_pos = [shop.pos[0], shop.pos[1] + 1, shop.pos[2]];
+    if let Some(id) = chest_id(host, level, sign_pos) {
+        if id.contains("sign") {
+            let _ = host.commands().run_command(&format!(
+                "setblock {} {} {} air replace",
+                sign_pos[0], sign_pos[1], sign_pos[2]
+            ));
+        }
+    }
+    let _ = host.commands().run_command(&format!("kill @e[tag=hs_shop_{}]", shop.id));
+}
+
 fn create(
-    state: &Mutex<ShopState>,
+    shop_state: &Mutex<ShopState>,
     claims_state: &Mutex<ClaimState>,
     host: &mut dyn ServerHost,
     player: PlayerRef,
@@ -161,13 +266,17 @@ fn create(
         tell(player, host, "只能在自己的领地内创建箱子商店。");
         return;
     }
+    let Some(bounds) = claims::claim_bounds_for_owner(claims_state, host, player) else {
+        tell(player, host, "只能在自己的领地内创建箱子商店。");
+        return;
+    };
     let Some(item) = first_item(host, level, pos) else {
         tell(player, host, "箱子里没有可出售的物品。");
         return;
     };
     let name = player.name(host).unwrap_or_default();
     let dim = dimension(player, host);
-    let mut state = lock(state);
+    let mut state = lock(shop_state);
     ensure(&mut state, host);
     if let Some(error) = state.load_error.clone() {
         tell(player, host, error);
@@ -182,9 +291,25 @@ fn create(
         tell(player, host, format!("这里已经有商店 #{}（{} / 每件 {} 金币）。", old.id, old.item, old.price));
         return;
     }
+    let count = file
+        .shops
+        .iter()
+        .filter(|shop| {
+            shop.owner_name.eq_ignore_ascii_case(&name)
+                && shop.dimension == dim
+                && shop.pos[0] >= bounds.0
+                && shop.pos[0] <= bounds.1
+                && shop.pos[2] >= bounds.2
+                && shop.pos[2] <= bounds.3
+        })
+        .count();
+    if count >= MAX_SHOPS_PER_CLAIM {
+        tell(player, host, format!("这块领地最多创建 {MAX_SHOPS_PER_CLAIM} 个箱子商店。"));
+        return;
+    }
     let id = file.next_id;
     file.next_id += 1;
-    file.shops.push(Shop {
+    let shop = Shop {
         id,
         owner_uuid: format!("{:032x}", player.uuid()),
         owner_name: name.clone(),
@@ -193,15 +318,26 @@ fn create(
         item: item.clone(),
         price,
         created_at: now(),
-    });
+    };
+    file.shops.push(shop.clone());
     if let Err(error) = save(&mut state, host) {
         tell(player, host, error);
+        return;
+    }
+    drop(state);
+    if !place_visuals(host, level, &shop) {
+        let mut state = lock(shop_state);
+        if let Some(file) = state.file.as_mut() {
+            file.shops.retain(|entry| entry.id != id);
+            let _ = save(&mut state, host);
+        }
+        tell(player, host, "箱子上方需要留空一格放牌子，商店创建失败。");
         return;
     }
     tell(
         player,
         host,
-        format!("箱子商店 #{id} 已创建：{item}，每件 {price} 金币。右键箱子可购买，物品从箱内扣库存。"),
+        format!("箱子商店 #{id} 已创建：{item}，每件 {price} 金币。牌子和悬浮物品已生成。"),
     );
 }
 
@@ -248,6 +384,7 @@ fn buy(
     }
     let (Some(slot), Some(resource)) = (slot, resource) else {
         tell(buyer, host, "商店已售罄。");
+        refresh_sign(host, level, &shop);
         return true;
     };
     let balance = economy::balance_of(economy, host, &buyer_name).unwrap_or(0);
@@ -270,6 +407,7 @@ fn buy(
         Ok(Some(stack)) => {
             let _ = buyer.give_stack(host, stack);
             tell(buyer, host, format!("购买成功：{} ×1，花费 {} 金币。", shop.item, shop.price));
+            refresh_sign(host, level, &shop);
         }
         _ => {
             let _ = economy::add_balance(economy, host, &buyer_name, shop.price);
@@ -282,27 +420,26 @@ fn buy(
 fn remove(state: &Mutex<ShopState>, host: &mut dyn ServerHost, player: PlayerRef, id: u64) {
     let name = player.name(host).unwrap_or_default();
     let dim = dimension(player, host);
+    let Some(level) = player.level(host) else { return };
     let mut state = lock(state);
     ensure(&mut state, host);
     let Some(file) = state.file.as_mut() else { return };
-    let before = file.shops.len();
     let removed = file
         .shops
         .iter()
         .find(|shop| shop.id == id && shop.owner_name.eq_ignore_ascii_case(&name) && shop.dimension == dim)
-        .map(|shop| shop.pos);
-    file.shops.retain(|shop| shop.id != id);
-    if file.shops.len() == before {
+        .cloned();
+    let Some(shop) = removed else {
         tell(player, host, "没有找到你的这个商店。");
         return;
-    }
+    };
+    file.shops.retain(|entry| entry.id != id);
     if let Err(error) = save(&mut state, host) {
         tell(player, host, error);
         return;
     }
-    if let Some(pos) = removed {
-        let _ = pos;
-    }
+    drop(state);
+    remove_visuals(host, level, &shop);
     tell(player, host, format!("商店 #{id} 已删除，箱子内物品保持不变。"));
 }
 
@@ -348,16 +485,27 @@ pub fn break_block(state: &Mutex<ShopState>, host: &mut dyn ServerHost, event: &
         .and_then(|player| player.dimension(host))
         .map(|value| value.to_string())
         .unwrap_or_default();
-    let mut state = lock(state);
-    ensure(&mut state, host);
-    let Some(file) = state.file.as_mut() else { return Flow::Continue };
-    let before = file.shops.len();
-    file.shops.retain(|shop| !(shop.pos == event.pos && shop.dimension == dim));
-    if file.shops.len() == before {
-        return Flow::Continue;
-    }
-    if let Err(error) = save(&mut state, host) {
-        log::warn!("shop: {error}");
+    let removed = {
+        let mut state = lock(state);
+        ensure(&mut state, host);
+        let Some(file) = state.file.as_mut() else { return Flow::Continue };
+        let found = file
+            .shops
+            .iter()
+            .find(|shop| shop.pos == event.pos && shop.dimension == dim)
+            .cloned();
+        if found.is_some() {
+            file.shops.retain(|shop| !(shop.pos == event.pos && shop.dimension == dim));
+            if let Err(error) = save(&mut state, host) {
+                log::warn!("shop: {error}");
+            }
+        }
+        found
+    };
+    if let Some(shop) = removed {
+        if let Some(level) = host.players().acting_player().and_then(|player| player.level(host)) {
+            remove_visuals(host, level, &shop);
+        }
     }
     Flow::Continue
 }
@@ -382,7 +530,7 @@ pub fn registered_player_command(
     match parts.get(1).copied() {
         Some("create") => match parts.get(2).and_then(|value| value.parse::<i64>().ok()) {
             Some(price) => create(state, claims_state, host, player, price),
-            None => tell(player, host, "用法：/shop create <每件价格>（手持/看着自己领地内的箱子）"),
+            None => tell(player, host, "用法：/shop create <每件价格>（看着自己领地内的箱子）"),
         },
         Some("remove") | Some("delete") => match parts.get(2).and_then(|value| value.parse::<u64>().ok()) {
             Some(id) => remove(state, host, player, id),
