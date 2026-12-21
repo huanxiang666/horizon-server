@@ -9,15 +9,17 @@ mod auth;
 mod files;
 mod http;
 mod server;
+mod terminal;
 mod tls;
 
 use auth::Auth;
 use http::{Request, Response};
+use rustls::ServerConfig;
 use serde_json::{Value, json};
 use std::{
     net::{SocketAddr, TcpListener, UdpSocket},
-    path::PathBuf,
-    sync::{Arc, Mutex},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, RwLock},
     thread,
 };
 
@@ -49,8 +51,10 @@ struct Panel {
     dir: PathBuf,
     bind: SocketAddr,
     auth: Auth,
-    tls: tls::Identity,
+    tls: Mutex<tls::Identity>,
+    tls_config: Arc<RwLock<Arc<ServerConfig>>>,
     job: Mutex<Job>,
+    terminals: terminal::Manager,
 }
 
 fn main() {
@@ -110,7 +114,8 @@ fn print_help() {
            --bind ADDR:PORT   监听地址（默认 0.0.0.0:8443，HTTPS 自签证书）\n\
            --reset-password   把管理员账户重置为 admin / admin，并要求下次登录修改\n\
            --help             显示此帮助\n\n\
-         首次启动会生成自签证书和默认账户 admin / admin；首次登录必须修改密码。"
+         首次启动会生成自签证书和默认账户 admin / admin；首次登录必须修改密码。\n\
+         登录后可在“HTTPS 证书”页上传自定义 PEM 证书和私钥，或恢复自签证书。"
     );
 }
 
@@ -123,13 +128,19 @@ fn run(dir: PathBuf, bind: SocketAddr, reset_password: bool) -> Result<(), Strin
         return Ok(());
     }
     let identity = tls::load_or_generate(&dir, Some(bind.ip()))?;
+    let cert_path = identity.cert_path.clone();
+    let fingerprint = identity.fingerprint.clone();
+    let custom = identity.custom;
+    let tls_config = Arc::new(RwLock::new(identity.config.clone()));
     let listener = TcpListener::bind(bind).map_err(|e| format!("无法监听 {bind}: {e}"))?;
     let state = Arc::new(Panel {
         dir,
         bind,
         auth,
-        tls: identity,
+        tls: Mutex::new(identity),
+        tls_config,
         job: Mutex::new(Job::default()),
+        terminals: terminal::Manager::new(),
     });
     let handler: Arc<dyn Fn(&Request) -> Response + Send + Sync> = {
         let state = state.clone();
@@ -142,11 +153,12 @@ fn run(dir: PathBuf, bind: SocketAddr, reset_password: bool) -> Result<(), Strin
             println!("  局域网: https://{ip}:{}", state.bind.port());
         }
     }
-    println!("  证书: {}", state.tls.cert_path.display());
-    println!("  指纹: {}", state.tls.fingerprint);
+    println!("  证书: {}", cert_path.display());
+    println!("  指纹: {}", fingerprint);
+    println!("  类型: {}", if custom { "自定义证书" } else { "自签证书" });
     println!("  账户: admin / admin（首次登录必须修改密码）");
     println!("  HTTPS 使用自签证书；浏览器首次访问需要手动信任。");
-    http::serve_tls(listener, state.tls.config.clone(), handler).map_err(|e| e.to_string())
+    http::serve_tls(listener, state.tls_config.clone(), handler).map_err(|e| e.to_string())
 }
 
 fn display_address(state: &Panel) -> String {
@@ -176,14 +188,8 @@ fn route(state: &Arc<Panel>, request: &Request) -> Response {
         ("GET", "/favicon.ico") => return Response::text(204, "image/x-icon", ""),
         ("POST", "/api/login") => return login(state, request),
         ("POST", "/api/logout") => return logout(state, request),
-        ("GET", "/api/cert.pem") => {
-            return Response::text(200, "application/x-pem-file", tls::pem(&state.tls.cert_der))
-                .with("Content-Disposition", "attachment; filename=\"horizon-panel-cert.pem\"");
-        }
-        ("GET", "/api/cert.der") => {
-            return Response::bytes(200, "application/pkix-cert", state.tls.cert_der.clone())
-                .with("Content-Disposition", "attachment; filename=\"horizon-panel-cert.der\"");
-        }
+        ("GET", "/api/cert.pem") => return cert_pem_response(state),
+        ("GET", "/api/cert.der") => return cert_der_response(state),
         _ => {}
     }
     let token = request.cookie(COOKIE).unwrap_or_default();
@@ -192,20 +198,7 @@ fn route(state: &Arc<Panel>, request: &Request) -> Response {
     };
     let must_change = state.auth.must_change();
     match (method, path) {
-        ("GET", "/api/me") => {
-            return Response::json(
-                200,
-                &json!({
-                    "username": state.auth.username(),
-                    "must_change_password": must_change,
-                    "version": VERSION,
-                    "bind": state.bind.to_string(),
-                    "server_dir": state.dir.display().to_string(),
-                    "cert_fingerprint": state.tls.fingerprint,
-                    "cert_path": state.tls.cert_path.display().to_string(),
-                }),
-            );
-        }
+        ("GET", "/api/me") => return me_json(state, must_change),
         ("POST", "/api/change-password") => return change_password(state, request),
         _ => {}
     }
@@ -231,6 +224,9 @@ fn route(state: &Arc<Panel>, request: &Request) -> Response {
                 .unwrap_or(200);
             Response::json(200, &json!({ "logs": server::logs(&state.dir, lines) }))
         }
+        ("GET", "/api/cert") => cert_json(state),
+        ("POST", "/api/cert") => install_cert(state, request),
+        ("POST", "/api/cert/reset") => reset_cert(state),
         ("GET", "/api/config") => match server::config(&state.dir) {
             Ok(config) => Response::json(200, &json!({ "config": config })),
             Err(error) => Response::error(400, &error),
@@ -269,8 +265,256 @@ fn route(state: &Arc<Panel>, request: &Request) -> Response {
                 Err(error) => Response::error(400, &error),
             }
         }
+        ("POST", "/api/files/mkdir") => {
+            let body = match json_body(request) {
+                Ok(body) => body,
+                Err(error) => return Response::error(400, &error),
+            };
+            let Some(rel) = body.get("path").and_then(Value::as_str) else {
+                return Response::error(400, "缺少 path");
+            };
+            match files::create_dir(&state.dir, rel) {
+                Ok(path) => Response::json(200, &json!({ "ok": true, "path": path })),
+                Err(error) => Response::error(400, &error),
+            }
+        }
+        ("POST", "/api/files/rename") => {
+            let body = match json_body(request) {
+                Ok(body) => body,
+                Err(error) => return Response::error(400, &error),
+            };
+            let Some(rel) = body.get("path").and_then(Value::as_str) else {
+                return Response::error(400, "缺少 path");
+            };
+            let Some(name) = body.get("name").and_then(Value::as_str) else {
+                return Response::error(400, "缺少 name");
+            };
+            match files::rename(&state.dir, rel, name) {
+                Ok(path) => Response::json(200, &json!({ "ok": true, "path": path })),
+                Err(error) => Response::error(400, &error),
+            }
+        }
+        ("POST", "/api/files/delete") => {
+            let body = match json_body(request) {
+                Ok(body) => body,
+                Err(error) => return Response::error(400, &error),
+            };
+            let Some(rel) = body.get("path").and_then(Value::as_str) else {
+                return Response::error(400, "缺少 path");
+            };
+            match files::delete(&state.dir, rel) {
+                Ok(path) => Response::json(200, &json!({ "ok": true, "path": path })),
+                Err(error) => Response::error(400, &error),
+            }
+        }
+        ("POST", "/api/files/upload") => {
+            let dir = request.param("path").unwrap_or_default();
+            let Some(name) = request.param("name") else {
+                return Response::error(400, "缺少 name");
+            };
+            let overwrite = request.param("overwrite").as_deref() == Some("1");
+            match files::upload(&state.dir, &dir, &name, &request.body, overwrite) {
+                Ok(path) => Response::json(200, &json!({ "ok": true, "path": path })),
+                Err(error) => Response::error(400, &error),
+            }
+        }
+        ("GET", "/api/files/download") => {
+            let rel = request.param("path").unwrap_or_default();
+            match files::download_path(&state.dir, &rel) {
+                Ok((target, shown)) => {
+                    let name = Path::new(&shown)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("download")
+                        .to_string();
+                    Response::file(200, "application/octet-stream", target)
+                        .with("Content-Disposition", download_disposition(&name))
+                }
+                Err(error) => Response::error(400, &error),
+            }
+        }
+        ("GET", "/api/files/archive") => {
+            let rel = request.param("path").unwrap_or_default();
+            match files::archive(&state.dir, &rel) {
+                Ok((temp, name)) => Response::temp_file(200, "application/zip", temp)
+                    .with("Content-Disposition", download_disposition(&name)),
+                Err(error) => Response::error(400, &error),
+            }
+        }
+        ("GET", "/api/terminals") => Response::json(200, &json!({ "terminals": state.terminals.list() })),
+        ("POST", "/api/terminals") => create_terminal(state, request),
+        ("GET", "/api/terminal/output") => terminal_output(state, request),
+        ("POST", "/api/terminal/input") => terminal_input(state, request),
+        ("POST", "/api/terminal/stop") => terminal_control(state, request, "stop"),
+        ("POST", "/api/terminal/restart") => terminal_control(state, request, "restart"),
+        ("POST", "/api/terminal/close") => terminal_control(state, request, "close"),
         _ => Response::error(404, "没有这个接口"),
     }
+}
+
+fn me_json(state: &Arc<Panel>, must_change: bool) -> Response {
+    let tls = state.tls.lock().unwrap_or_else(|p| p.into_inner());
+    Response::json(
+        200,
+        &json!({
+            "username": state.auth.username(),
+            "must_change_password": must_change,
+            "version": VERSION,
+            "bind": state.bind.to_string(),
+            "server_dir": state.dir.display().to_string(),
+            "cert_fingerprint": tls.fingerprint,
+            "cert_path": tls.cert_path.display().to_string(),
+            "cert_custom": tls.custom,
+        }),
+    )
+}
+
+fn cert_json(state: &Arc<Panel>) -> Response {
+    let tls = state.tls.lock().unwrap_or_else(|p| p.into_inner());
+    Response::json(
+        200,
+        &json!({
+            "custom": tls.custom,
+            "custom_certificate": tls.custom,
+            "fingerprint": tls.fingerprint,
+            "cert_path": tls.cert_path.display().to_string(),
+            "self_signed": !tls.custom,
+        }),
+    )
+}
+
+fn cert_pem_response(state: &Arc<Panel>) -> Response {
+    let tls = state.tls.lock().unwrap_or_else(|p| p.into_inner());
+    Response::text(200, "application/x-pem-file", tls::pem_chain(&tls.chain_der))
+        .with("Content-Disposition", "attachment; filename=\"horizon-panel-cert.pem\"")
+}
+
+fn cert_der_response(state: &Arc<Panel>) -> Response {
+    let tls = state.tls.lock().unwrap_or_else(|p| p.into_inner());
+    Response::bytes(200, "application/pkix-cert", tls.cert_der.clone())
+        .with("Content-Disposition", "attachment; filename=\"horizon-panel-cert.der\"")
+}
+
+fn replace_tls(state: &Arc<Panel>, identity: tls::Identity) {
+    *state.tls_config.write().unwrap_or_else(|p| p.into_inner()) = identity.config.clone();
+    *state.tls.lock().unwrap_or_else(|p| p.into_inner()) = identity;
+}
+
+fn install_cert(state: &Arc<Panel>, request: &Request) -> Response {
+    let body = match json_body(request) {
+        Ok(body) => body,
+        Err(error) => return Response::error(400, &error),
+    };
+    let Some(cert) = body.get("cert").and_then(Value::as_str) else {
+        return Response::error(400, "缺少 cert PEM 内容");
+    };
+    let Some(key) = body.get("key").and_then(Value::as_str) else {
+        return Response::error(400, "缺少 key PEM 内容");
+    };
+    match tls::install_pem(&state.dir, cert, key) {
+        Ok(identity) => {
+            replace_tls(state, identity);
+            cert_json(state)
+        }
+        Err(error) => Response::error(400, &error),
+    }
+}
+
+fn reset_cert(state: &Arc<Panel>) -> Response {
+    match tls::reset_self_signed(&state.dir, Some(state.bind.ip())) {
+        Ok(identity) => {
+            replace_tls(state, identity);
+            cert_json(state)
+        }
+        Err(error) => Response::error(400, &error),
+    }
+}
+
+fn create_terminal(state: &Arc<Panel>, request: &Request) -> Response {
+    let body = match json_body(request) {
+        Ok(body) => body,
+        Err(error) => return Response::error(400, &error),
+    };
+    let name = body.get("name").and_then(Value::as_str).unwrap_or("");
+    let kind = body.get("kind").and_then(Value::as_str).unwrap_or("shell");
+    let command = body.get("command").and_then(Value::as_str).unwrap_or("");
+    match state.terminals.create(&state.dir, name, kind, command) {
+        Ok(info) => Response::json(200, &json!({ "ok": true, "terminal": info })),
+        Err(error) => Response::error(400, &error),
+    }
+}
+
+fn terminal_output(state: &Arc<Panel>, request: &Request) -> Response {
+    let Some(id) = request.param("id") else {
+        return Response::error(400, "缺少 id");
+    };
+    let lines = request
+        .param("lines")
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(500);
+    match state.terminals.output(&state.dir, &id, lines) {
+        Ok((terminal, lines)) => Response::json(200, &json!({ "terminal": terminal, "lines": lines })),
+        Err(error) => Response::error(404, &error),
+    }
+}
+
+fn terminal_input(state: &Arc<Panel>, request: &Request) -> Response {
+    let body = match json_body(request) {
+        Ok(body) => body,
+        Err(error) => return Response::error(400, &error),
+    };
+    let Some(id) = body.get("id").and_then(Value::as_str) else {
+        return Response::error(400, "缺少 id");
+    };
+    let line = body.get("line").and_then(Value::as_str).unwrap_or("");
+    match state.terminals.input(&state.dir, id, line) {
+        Ok(output) => Response::json(200, &json!({ "ok": true, "output": output })),
+        Err(error) => Response::error(400, &error),
+    }
+}
+
+fn terminal_control(state: &Arc<Panel>, request: &Request, action: &str) -> Response {
+    let body = match json_body(request) {
+        Ok(body) => body,
+        Err(error) => return Response::error(400, &error),
+    };
+    let Some(id) = body.get("id").and_then(Value::as_str) else {
+        return Response::error(400, "缺少 id");
+    };
+    let result = match action {
+        "stop" => state.terminals.stop(id).map(|terminal| json!({ "ok": true, "terminal": terminal })),
+        "restart" => state.terminals.restart(id).map(|terminal| json!({ "ok": true, "terminal": terminal })),
+        "close" => state.terminals.close(id).map(|()| json!({ "ok": true })),
+        _ => Err("未知的终端操作".into()),
+    };
+    match result {
+        Ok(value) => Response::json(200, &value),
+        Err(error) => Response::error(400, &error),
+    }
+}
+
+fn percent_encode_name(name: &str) -> String {
+    let mut out = String::new();
+    for byte in name.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(*byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+fn download_disposition(name: &str) -> String {
+    let fallback: String = name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '_' })
+        .collect();
+    let fallback = if fallback.is_empty() { "download".to_string() } else { fallback };
+    format!(
+        "attachment; filename=\"{fallback}\"; filename*=UTF-8''{}",
+        percent_encode_name(name)
+    )
 }
 
 fn login(state: &Arc<Panel>, request: &Request) -> Response {

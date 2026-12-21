@@ -91,6 +91,14 @@ pub fn set_config(dir: &Path, changes: &[(String, String)]) -> Result<String, St
     Ok(text)
 }
 
+/// Run one command on the game console through `horizon-server cmd`.
+pub fn command(dir: &Path, line: &str) -> (bool, String) {
+    match run(dir, &["cmd", line]) {
+        Ok(result) => result,
+        Err(error) => (false, error),
+    }
+}
+
 pub fn logs(dir: &Path, lines: usize) -> String {
     let lines = lines.clamp(1, 2000);
     for name in ["latest.log", "supervisor.log"] {

@@ -3,10 +3,14 @@
 const $ = (id) => document.getElementById(id);
 const PAGES = {
   dashboard: ["仪表盘", "服务器运行状态、资源使用和最近日志"],
-  files: ["文件管理", "浏览服务器目录，编辑文本文件与配置"],
+  files: ["文件管理", "浏览、上传、下载、重命名和打包服务器文件"],
+  terminals: ["终端", "游戏控制台与多个自定义终端（Shell、frp 等）"],
+  startup: ["启动脚本", "查看和修改服务器目录中的启动脚本"],
   config: ["配置文件", "直接编辑 server.toml，保存后重启生效"],
   settings: ["服务器设置", "崩溃自动重启、内存与 CPU 使用上限"],
+  cert: ["HTTPS 证书", "使用自签证书，或上传自己的 PEM 证书和私钥"],
   logs: ["日志", "查看服务器最新日志"],
+  account: ["账户安全", "登录后随时修改管理员密码"],
 };
 
 const state = {
@@ -16,11 +20,22 @@ const state = {
   config: null,
   job: null,
   lastJobKey: "",
-  filePath: "",
-  editing: null,
-  original: "",
   pollTimer: null,
   jobTimer: null,
+  filePath: "",
+  files: [],
+  editors: [],
+  activeEditor: -1,
+  configOriginal: "",
+  startupScripts: [],
+  startupSelected: "",
+  terminals: [],
+  activeTerminal: null,
+  terminalTimer: null,
+  terminalBusy: false,
+  terminalHistory: [],
+  historyIndex: -1,
+  autoTerminalTried: false,
 };
 
 async function rawFetch(method, path, body) {
@@ -67,18 +82,22 @@ function toast(message, kind = "") {
 
 function showLogin() {
   stopPolling();
+  stopTerminalPolling();
   $("login").hidden = false;
   $("change").hidden = true;
   $("app").hidden = true;
+  closeEditorModal();
   $("login-pass").value = "";
   $("login-error").hidden = true;
 }
 
 function showChange() {
   stopPolling();
+  stopTerminalPolling();
   $("login").hidden = true;
   $("change").hidden = false;
   $("app").hidden = true;
+  closeEditorModal();
   $("change-current").value = "";
   $("change-new").value = "";
   $("change-confirm").value = "";
@@ -89,8 +108,8 @@ function showApp() {
   $("login").hidden = true;
   $("change").hidden = true;
   $("app").hidden = false;
-  $("me-line").textContent = `${state.me?.username || "admin"} · 面板 v${state.me?.version || ""}`;
-  switchPage(state.page);
+  $("me-line").textContent = `${state.me?.username || "admin"} · 面板 v${state.me?.version || ""}${state.me?.cert_custom ? " · 自定义证书" : ""}`;
+  switchPage(state.page, true);
   startPolling();
 }
 
@@ -108,7 +127,19 @@ function startPolling() {
   state.jobTimer = setInterval(loadJob, 1200);
 }
 
-function switchPage(page) {
+function stopTerminalPolling() {
+  if (state.terminalTimer) clearInterval(state.terminalTimer);
+  state.terminalTimer = null;
+}
+
+function startTerminalPolling() {
+  stopTerminalPolling();
+  loadTerminalOutput();
+  state.terminalTimer = setInterval(loadTerminalOutput, 1500);
+}
+
+function switchPage(page, force = false) {
+  if (!PAGES[page]) page = "dashboard";
   state.page = page;
   for (const section of document.querySelectorAll("section.page")) {
     section.hidden = section.dataset.page !== page;
@@ -118,11 +149,21 @@ function switchPage(page) {
   }
   $("page-title").textContent = PAGES[page][0];
   $("page-lead").textContent = PAGES[page][1];
+  if (page === "terminals") startTerminalPolling();
+  else stopTerminalPolling();
   if (page === "dashboard") loadDashboardLogs();
   if (page === "files") loadFiles(state.filePath);
+  if (page === "terminals") loadTerminals(!state.autoTerminalTried);
+  if (page === "startup") loadStartup();
   if (page === "config") loadConfigEditor();
   if (page === "settings") loadSettings();
+  if (page === "cert") loadCert();
   if (page === "logs") loadLogs();
+  if (force) {
+    // 重新进入页面时恢复滚动到底部
+    const output = $("terminal-output");
+    if (output) output.scrollTop = output.scrollHeight;
+  }
 }
 
 function phaseLabel(phase) {
@@ -215,7 +256,7 @@ async function loadJob() {
       }
     }
   } catch (e) {
-    // 401 already handled
+    // api() handles session expiry
   }
 }
 
@@ -246,110 +287,603 @@ async function loadDashboardLogs() {
   }
 }
 
-async function loadLogs() {
-  const lines = Math.max(10, Math.min(2000, Number($("logs-lines").value) || 200));
-  try {
-    const data = await api("GET", `/api/logs?lines=${lines}`);
-    $("logs-text").textContent = data.logs || "暂无日志。";
-  } catch (e) {
-    $("logs-text").textContent = e.message;
+/* ---------------- Syntax highlighting ---------------- */
+
+const CODE_KEYWORDS = new Set([
+  "if", "then", "else", "elif", "fi", "for", "do", "done", "case", "esac", "while", "until",
+  "function", "in", "export", "local", "readonly", "return", "set", "unset", "source", "shift",
+  "import", "from", "const", "let", "var", "class", "extends", "new", "this", "throw", "try",
+  "catch", "finally", "async", "await", "yield", "typeof", "instanceof", "delete", "void",
+  "default", "switch", "break", "continue", "def", "lambda", "with", "as", "pass", "raise",
+  "echo", "printf", "exec", "cd", "pwd", "read", "test", "true", "false", "null", "none",
+]);
+const CODE_LITERALS = new Set(["true", "false", "null", "none", "yes", "no", "on", "off", "auto"]);
+
+function escapeHtml(value) {
+  return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+function tok(kind, text) {
+  return `<span class="tok-${kind}">${escapeHtml(text)}</span>`;
+}
+
+function langFromPath(path) {
+  const name = (path || "").split("/").pop().toLowerCase();
+  const ext = name.includes(".") ? name.split(".").pop() : "";
+  if (ext === "toml") return "toml";
+  if (["properties", "ini", "conf", "cfg", "env"].includes(ext)) return "properties";
+  if (["yaml", "yml"].includes(ext)) return "yaml";
+  if (ext === "json" || ext === "jsonc") return "json";
+  if (["sh", "bash", "zsh"].includes(ext)) return "sh";
+  if (["js", "mjs", "cjs", "ts"].includes(ext)) return "js";
+  if (ext === "css") return "css";
+  if (["html", "htm", "xml", "svg"].includes(ext)) return "html";
+  if (["md", "markdown"].includes(ext)) return "md";
+  if (ext === "log") return "log";
+  if (ext === "bat" || ext === "cmd") return "sh";
+  return "text";
+}
+
+function lineStart(code, i) {
+  return code.lastIndexOf("\n", i - 1) + 1;
+}
+
+function nextNonSpace(code, i) {
+  while (i < code.length && (code[i] === " " || code[i] === "\t")) i++;
+  return i;
+}
+
+function blankBefore(code, i) {
+  return code.slice(lineStart(code, i), i).trim() === "";
+}
+
+function highlightCode(code, lang) {
+  let out = "";
+  let i = 0;
+  const n = code.length;
+  const hashComment = ["toml", "properties", "yaml", "sh", "log"].includes(lang);
+  const slashComment = lang === "js" || lang === "css";
+  while (i < n) {
+    const ch = code[i];
+    if (lang === "html" && code.startsWith("<!--", i)) {
+      const endAt = code.indexOf("-->", i + 4);
+      const end = endAt < 0 ? n : endAt + 3;
+      out += tok("comment", code.slice(i, end));
+      i = end;
+      continue;
+    }
+    if ((lang === "js" || lang === "css") && code.startsWith("/*", i)) {
+      const endAt = code.indexOf("*/", i + 2);
+      const end = endAt < 0 ? n : endAt + 2;
+      out += tok("comment", code.slice(i, end));
+      i = end;
+      continue;
+    }
+    if (hashComment && ch === "#" && (i === 0 || /\s/.test(code[i - 1]) || code[i - 1] === ";")) {
+      let end = code.indexOf("\n", i);
+      if (end < 0) end = n;
+      out += tok("comment", code.slice(i, end));
+      i = end;
+      continue;
+    }
+    if (slashComment && code.startsWith("//", i)) {
+      let end = code.indexOf("\n", i);
+      if (end < 0) end = n;
+      out += tok("comment", code.slice(i, end));
+      i = end;
+      continue;
+    }
+    if (lang === "md" && ch === "#" && blankBefore(code, i)) {
+      let end = code.indexOf("\n", i);
+      if (end < 0) end = n;
+      out += tok("section", code.slice(i, end));
+      i = end;
+      continue;
+    }
+    if (lang === "html" && ch === "<") {
+      let end = i + 1;
+      let quote = "";
+      while (end < n) {
+        const c = code[end];
+        if (quote) {
+          if (c === quote) quote = "";
+        } else if (c === "\"" || c === "'") {
+          quote = c;
+        } else if (c === ">") {
+          end++;
+          break;
+        }
+        end++;
+      }
+      out += tok("tag", code.slice(i, end));
+      i = end;
+      continue;
+    }
+    if (ch === "\"" || ch === "'" || (ch === "`" && (lang === "js" || lang === "sh"))) {
+      const start = i;
+      const quote = ch;
+      i++;
+      while (i < n) {
+        if (code[i] === "\\" && lang !== "toml") {
+          i += 2;
+          continue;
+        }
+        if (code[i] === quote) {
+          i++;
+          break;
+        }
+        if (code[i] === "\n" && quote !== "`") break;
+        i++;
+      }
+      const raw = code.slice(start, i);
+      const after = nextNonSpace(code, i);
+      const isKey = (lang === "json" || lang === "yaml") && code[after] === ":";
+      out += tok(isKey ? "key" : "string", raw);
+      continue;
+    }
+    if ((lang === "toml" || lang === "properties") && ch === "[" && blankBefore(code, i)) {
+      let end = code.indexOf("]", i);
+      if (end < 0 || code.slice(i, end).includes("\n")) {
+        end = code.indexOf("\n", i);
+        if (end < 0) end = n;
+      } else {
+        end++;
+      }
+      out += tok("section", code.slice(i, end));
+      i = end;
+      continue;
+    }
+    if (lang === "sh" && ch === "$") {
+      const match = /^\$(\{[^}\n]*\}|[A-Za-z_][A-Za-z0-9_]*|[0-9@*#?$!-])/.exec(code.slice(i));
+      if (match) {
+        out += tok("variable", match[0]);
+        i += match[0].length;
+        continue;
+      }
+    }
+    if (/[0-9]/.test(ch) && (i === 0 || !/[A-Za-z0-9_]/.test(code[i - 1]))) {
+      const match = /^(0x[0-9A-Fa-f]+|0b[01]+|[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)/.exec(code.slice(i));
+      if (match) {
+        out += tok("number", match[0]);
+        i += match[0].length;
+        continue;
+      }
+    }
+    if (/[A-Za-z_]/.test(ch)) {
+      const start = i;
+      i++;
+      while (i < n && /[A-Za-z0-9_-]/.test(code[i])) i++;
+      const word = code.slice(start, i);
+      const after = nextNonSpace(code, i);
+      const isKey = ["toml", "properties", "yaml"].includes(lang)
+        && (code[after] === "=" || code[after] === ":")
+        && blankBefore(code, start);
+      if (isKey) out += tok("key", word);
+      else if (CODE_LITERALS.has(word.toLowerCase())) out += tok("literal", word);
+      else if (CODE_KEYWORDS.has(word)) out += tok("keyword", word);
+      else out += escapeHtml(word);
+      continue;
+    }
+    if (ch === "\n") {
+      out += "\n";
+      i++;
+      continue;
+    }
+    if ("{}[]():;,=+-*/<>!&|.?".includes(ch)) {
+      out += tok("punct", ch);
+      i++;
+      continue;
+    }
+    out += escapeHtml(ch);
+    i++;
+  }
+  return out;
+}
+
+function lineNumbers(text) {
+  const count = text.split("\n").length;
+  let out = "";
+  for (let i = 1; i <= count; i++) out += `${i}${i === count ? "" : "\n"}`;
+  return out;
+}
+
+function syncCodeScroll(textarea, highlight, gutter) {
+  highlight.scrollTop = textarea.scrollTop;
+  highlight.scrollLeft = textarea.scrollLeft;
+  gutter.scrollTop = textarea.scrollTop;
+}
+
+/* ---------------- File editor (multi-tab + highlighting) ---------------- */
+
+function captureEditor() {
+  const index = state.activeEditor;
+  if (index < 0 || !state.editors[index]) return;
+  const editor = state.editors[index];
+  const textarea = $("editor-text");
+  const text = textarea.value;
+  if (editor) {
+    editor.content = text;
+    editor.dirty = editor.original !== text;
+    editor.selectionStart = textarea.selectionStart;
+    editor.selectionEnd = textarea.selectionEnd;
+    editor.scrollTop = textarea.scrollTop;
   }
 }
+
+function renderEditorTabs() {
+  const box = $("editor-tabs");
+  box.replaceChildren();
+  state.editors.forEach((editor, index) => {
+    const tab = document.createElement("div");
+    tab.className = `editor-tab${index === state.activeEditor ? " active" : ""}`;
+    const name = document.createElement("button");
+    name.type = "button";
+    name.className = "tab-name";
+    name.textContent = `${editor.dirty ? "● " : ""}${editor.path.split("/").pop()}`;
+    name.title = editor.path;
+    name.addEventListener("click", () => {
+      captureEditor();
+      state.activeEditor = index;
+      renderEditor();
+    });
+    const close = document.createElement("button");
+    close.type = "button";
+    close.className = "tab-close";
+    close.textContent = "×";
+    close.title = "关闭标签";
+    close.addEventListener("click", (event) => {
+      event.stopPropagation();
+      closeEditor(index);
+    });
+    tab.append(name, close);
+    box.append(tab);
+  });
+}
+
+function refreshEditorHighlight() {
+  const editor = state.editors[state.activeEditor];
+  if (!editor) return;
+  const lang = langFromPath(editor.path);
+  $("editor-highlight-code").innerHTML = highlightCode(editor.content, lang);
+  $("editor-gutter").textContent = lineNumbers(editor.content);
+  $("editor-lang").textContent = lang;
+  $("editor-path").textContent = editor.path;
+  $("editor-state").textContent = editor.dirty ? "有未保存修改" : "已保存";
+  syncCodeScroll($("editor-text"), $("editor-highlight"), $("editor-gutter"));
+}
+
+function renderEditor() {
+  const editor = state.editors[state.activeEditor];
+  if (!editor) {
+    closeEditorModal();
+    return;
+  }
+  const textarea = $("editor-text");
+  textarea.value = editor.content;
+  textarea.setSelectionRange(editor.selectionStart || 0, editor.selectionEnd || 0);
+  renderEditorTabs();
+  refreshEditorHighlight();
+  textarea.focus({ preventScroll: true });
+  textarea.scrollTop = editor.scrollTop || 0;
+  syncCodeScroll(textarea, $("editor-highlight"), $("editor-gutter"));
+}
+
+async function openEditor(path) {
+  let index = state.editors.findIndex((editor) => editor.path === path);
+  if (index < 0) {
+    try {
+      const data = await api("GET", `/api/files/read?path=${encodeURIComponent(path)}`);
+      index = state.editors.findIndex((editor) => editor.path === data.path);
+      if (index < 0) {
+        state.editors.push({
+          path: data.path,
+          original: data.content,
+          content: data.content,
+          dirty: false,
+          selectionStart: 0,
+          selectionEnd: 0,
+          scrollTop: 0,
+        });
+        index = state.editors.length - 1;
+      }
+    } catch (error) {
+      toast(error.message, "bad");
+      return;
+    }
+  }
+  captureEditor();
+  state.activeEditor = index;
+  $("editor-modal").hidden = false;
+  document.body.classList.add("modal-open");
+  renderEditor();
+}
+
+function closeEditorModal() {
+  $("editor-modal").hidden = true;
+  document.body.classList.remove("modal-open");
+}
+
+function closeEditor(index) {
+  const editor = state.editors[index];
+  if (!editor) return;
+  if (editor.dirty && !window.confirm(`${editor.path} 有未保存修改，确定关闭吗？`)) return;
+  if (state.activeEditor === index) captureEditor();
+  state.editors.splice(index, 1);
+  if (!state.editors.length) {
+    state.activeEditor = -1;
+    closeEditorModal();
+  } else {
+    if (state.activeEditor > index) state.activeEditor--;
+    else if (state.activeEditor === index) state.activeEditor = Math.min(index, state.editors.length - 1);
+    renderEditor();
+  }
+}
+
+async function saveEditor() {
+  captureEditor();
+  const editor = state.editors[state.activeEditor];
+  if (!editor) return;
+  try {
+    await api("POST", "/api/files/write", { path: editor.path, content: editor.content });
+    editor.original = editor.content;
+    editor.dirty = false;
+    renderEditorTabs();
+    $("editor-state").textContent = "已保存";
+    toast("文件已保存", "good");
+  } catch (error) {
+    toast(error.message, "bad");
+  }
+}
+
+/* ---------------- Files ---------------- */
 
 async function loadFiles(path) {
   try {
     const data = await api("GET", `/api/files?path=${encodeURIComponent(path || "")}`);
     state.filePath = data.path || "";
+    state.files = data.entries || [];
     $("files-path").textContent = `/${state.filePath}`;
-    const list = $("file-list");
-    list.replaceChildren();
-    if (!data.entries.length) {
-      const empty = document.createElement("div");
-      empty.className = "file-row";
-      empty.textContent = "这个目录是空的";
-      list.append(empty);
-    }
-    for (const entry of data.entries) {
-      const row = document.createElement("div");
-      row.className = `file-row ${entry.is_dir ? "dir" : "file"}`;
-      const icon = document.createElement("span");
-      icon.textContent = entry.is_dir ? "📁" : "📄";
-      const name = document.createElement("span");
-      name.className = "name";
-      name.textContent = entry.name;
-      const meta = document.createElement("span");
-      meta.className = "size";
-      meta.textContent = entry.is_dir ? "目录" : fmtBytes(entry.size);
-      meta.title = entry.modified ? fmtDate(entry.modified) : "";
-      row.append(icon, name, meta);
-      row.addEventListener("click", () => {
-        if (entry.is_dir) loadFiles(entry.path);
-        else openEditor(entry.path);
-      });
-      list.append(row);
-    }
-  } catch (e) {
-    toast(e.message, "bad");
+    renderFiles();
+  } catch (error) {
+    toast(error.message, "bad");
   }
 }
 
-async function openEditor(path) {
-  try {
-    const data = await api("GET", `/api/files/read?path=${encodeURIComponent(path)}`);
-    state.editing = data.path;
-    state.original = data.content;
-    $("editor").hidden = false;
-    $("editor-path").textContent = data.path;
-    $("editor-text").value = data.content;
-    $("editor-state").textContent = `已加载 ${fmtBytes(data.size)}`;
-  } catch (e) {
-    toast(e.message, "bad");
+function fileButton(label, title, handler, danger = false) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = `ghost small${danger ? " danger" : ""}`;
+  button.textContent = label;
+  button.title = title;
+  button.addEventListener("click", (event) => {
+    event.stopPropagation();
+    handler();
+  });
+  return button;
+}
+
+function renderFiles() {
+  const list = $("file-list");
+  list.replaceChildren();
+  if (!state.files.length) {
+    const empty = document.createElement("div");
+    empty.className = "file-row";
+    empty.textContent = "这个目录是空的";
+    list.append(empty);
+    return;
+  }
+  for (const entry of state.files) {
+    const row = document.createElement("div");
+    row.className = `file-row ${entry.is_dir ? "dir" : "file"}`;
+    const icon = document.createElement("span");
+    icon.textContent = entry.is_dir ? "📁" : "📄";
+    const name = document.createElement("span");
+    name.className = "name";
+    name.textContent = entry.name;
+    name.title = entry.path;
+    name.addEventListener("click", (event) => {
+      event.stopPropagation();
+      if (entry.is_dir) loadFiles(entry.path);
+      else openEditor(entry.path);
+    });
+    const meta = document.createElement("span");
+    meta.className = "size";
+    meta.textContent = entry.is_dir ? "目录" : fmtBytes(entry.size);
+    meta.title = entry.modified ? fmtDate(entry.modified) : "";
+    const actions = document.createElement("div");
+    actions.className = "file-actions";
+    if (entry.is_dir) {
+      actions.append(
+        fileButton("打开", "打开目录", () => loadFiles(entry.path)),
+        fileButton("打包", "压缩并下载这个目录", () => downloadArchive(entry.path, `${entry.name}.zip`)),
+        fileButton("重命名", "重命名", () => renameEntry(entry)),
+        fileButton("删除", "删除目录", () => deleteEntry(entry), true),
+      );
+    } else {
+      actions.append(
+        fileButton("编辑", "在线编辑", () => openEditor(entry.path)),
+        fileButton("下载", "下载文件", () => downloadEntry(entry)),
+        fileButton("压缩", "压缩并下载", () => downloadArchive(entry.path, `${entry.name}.zip`)),
+        fileButton("重命名", "重命名", () => renameEntry(entry)),
+        fileButton("删除", "删除文件", () => deleteEntry(entry), true),
+      );
+    }
+    row.append(icon, name, meta, actions);
+    row.addEventListener("click", () => {
+      if (entry.is_dir) loadFiles(entry.path);
+      else openEditor(entry.path);
+    });
+    list.append(row);
   }
 }
 
-async function saveEditor() {
-  if (!state.editing) return;
-  try {
-    await api("POST", "/api/files/write", { path: state.editing, content: $("editor-text").value });
-    state.original = $("editor-text").value;
-    $("editor-state").textContent = "已保存";
-    toast("文件已保存", "good");
-  } catch (e) {
-    toast(e.message, "bad");
-  }
+function joinCurrentPath(name) {
+  return state.filePath ? `${state.filePath}/${name}` : name;
 }
 
 async function newFile() {
   const name = window.prompt("新文件名（相对于当前目录）", "new.txt");
   if (!name) return;
-  const path = state.filePath ? `${state.filePath}/${name}` : name;
   try {
-    await api("POST", "/api/files/write", { path, content: "" });
+    await api("POST", "/api/files/write", { path: joinCurrentPath(name), content: "" });
     await loadFiles(state.filePath);
-    await openEditor(path);
+    await openEditor(joinCurrentPath(name));
     toast("文件已创建", "good");
-  } catch (e) {
-    toast(e.message, "bad");
+  } catch (error) {
+    toast(error.message, "bad");
   }
+}
+
+async function newFolder() {
+  const name = window.prompt("新文件夹名称", "new-folder");
+  if (!name) return;
+  try {
+    await api("POST", "/api/files/mkdir", { path: joinCurrentPath(name) });
+    await loadFiles(state.filePath);
+    toast("文件夹已创建", "good");
+  } catch (error) {
+    toast(error.message, "bad");
+  }
+}
+
+async function renameEntry(entry) {
+  const name = window.prompt("新名称", entry.name);
+  if (!name || name === entry.name) return;
+  try {
+    await api("POST", "/api/files/rename", { path: entry.path, name });
+    await loadFiles(state.filePath);
+    toast("已重命名", "good");
+  } catch (error) {
+    toast(error.message, "bad");
+  }
+}
+
+async function deleteEntry(entry) {
+  if (!window.confirm(`确定删除 ${entry.path} 吗？${entry.is_dir ? "\n目录内的所有文件都会被删除。" : ""}`)) return;
+  try {
+    await api("POST", "/api/files/delete", { path: entry.path });
+    await loadFiles(state.filePath);
+    toast("已删除", "good");
+  } catch (error) {
+    toast(error.message, "bad");
+  }
+}
+
+async function saveBlob(blob, name) {
+  if (window.showSaveFilePicker) {
+    try {
+      const handle = await window.showSaveFilePicker({ suggestedName: name });
+      const writable = await handle.createWritable();
+      await writable.write(blob);
+      await writable.close();
+      toast("文件已保存", "good");
+      return;
+    } catch (error) {
+      if (error && error.name === "AbortError") return;
+      // 浏览器不支持或用户手势失效时退回普通下载
+    }
+  }
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = name;
+  document.body.append(anchor);
+  anchor.click();
+  anchor.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 3000);
+  toast("已开始下载", "good");
+}
+
+async function downloadUrl(path, fallbackName) {
+  try {
+    const response = await fetch(path, { credentials: "same-origin" });
+    if (response.status === 401) {
+      showLogin();
+      throw new Error("登录已失效，请重新登录");
+    }
+    if (!response.ok) {
+      const data = await response.json().catch(() => ({}));
+      throw new Error(data.error || `下载失败 (${response.status})`);
+    }
+    const blob = await response.blob();
+    await saveBlob(blob, fallbackName);
+  } catch (error) {
+    toast(error.message, "bad");
+  }
+}
+
+function downloadEntry(entry) {
+  downloadUrl(`/api/files/download?path=${encodeURIComponent(entry.path)}`, entry.name);
+}
+
+function downloadArchive(path, name) {
+  toast("正在压缩，请稍候…");
+  downloadUrl(`/api/files/archive?path=${encodeURIComponent(path)}`, name);
+}
+
+async function uploadFiles(fileList) {
+  const files = Array.from(fileList);
+  if (!files.length) return;
+  for (const file of files) {
+    let url = `/api/files/upload?path=${encodeURIComponent(state.filePath)}&name=${encodeURIComponent(file.name)}`;
+    try {
+      let response = await fetch(url, {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "X-Panel": "1" },
+        body: file,
+      });
+      let data = await response.json().catch(() => ({}));
+      if (!response.ok && /已存在/.test(data.error || "") && window.confirm(`${file.name} 已存在，覆盖吗？`)) {
+        url += "&overwrite=1";
+        response = await fetch(url, {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "X-Panel": "1" },
+          body: file,
+        });
+        data = await response.json().catch(() => ({}));
+      }
+      if (!response.ok) throw new Error(data.error || `上传失败 (${response.status})`);
+      toast(`已上传 ${file.name}`, "good");
+    } catch (error) {
+      toast(`${file.name}: ${error.message}`, "bad");
+    }
+  }
+  await loadFiles(state.filePath);
+}
+
+/* ---------------- Config editor ---------------- */
+
+function refreshConfigHighlight() {
+  const text = $("config-text").value;
+  $("config-highlight-code").innerHTML = highlightCode(text, "toml");
+  $("config-gutter").textContent = lineNumbers(text);
+  syncCodeScroll($("config-text"), $("config-highlight"), $("config-gutter"));
 }
 
 async function loadConfigEditor() {
   try {
     const data = await api("GET", "/api/files/read?path=server.toml");
+    state.configOriginal = data.content;
     $("config-text").value = data.content;
-  } catch (e) {
-    toast(e.message, "bad");
+    refreshConfigHighlight();
+  } catch (error) {
+    toast(error.message, "bad");
   }
 }
 
 async function saveConfigEditor() {
   try {
     await api("POST", "/api/files/write", { path: "server.toml", content: $("config-text").value });
+    state.configOriginal = $("config-text").value;
     toast("server.toml 已保存；重启服务器后生效", "good");
-  } catch (e) {
-    toast(e.message, "bad");
+  } catch (error) {
+    toast(error.message, "bad");
   }
 }
+
+/* ---------------- Settings ---------------- */
 
 async function loadSettings() {
   try {
@@ -363,8 +897,8 @@ async function loadSettings() {
     const cpu = Number(engine.cpu_limit_percent || 0);
     $("set-cpu-on").checked = cpu > 0;
     $("set-cpu").value = cpu > 0 ? cpu : 50;
-  } catch (e) {
-    toast(e.message, "bad");
+  } catch (error) {
+    toast(error.message, "bad");
   }
 }
 
@@ -386,11 +920,371 @@ async function saveSettings(event) {
     $("settings-state").textContent = "已保存；资源限制需重启服务器生效";
     toast(data.output?.trim() || "设置已保存；重启服务器后生效", "good");
     await loadSettings();
-  } catch (e) {
+  } catch (error) {
     $("settings-state").textContent = "";
-    toast(e.message, "bad");
+    toast(error.message, "bad");
   }
 }
+
+/* ---------------- Startup scripts ---------------- */
+
+async function loadStartup() {
+  try {
+    const data = await api("GET", "/api/files?path=");
+    state.startupScripts = (data.entries || []).filter((entry) =>
+      !entry.is_dir && /\.(sh|bash|bat|cmd|ps1)$/i.test(entry.name)
+    );
+    const select = $("startup-select");
+    select.replaceChildren();
+    for (const entry of state.startupScripts) {
+      const option = document.createElement("option");
+      option.value = entry.path;
+      option.textContent = entry.name;
+      select.append(option);
+    }
+    if (!state.startupScripts.some((entry) => entry.path === state.startupSelected)) {
+      state.startupSelected = state.startupScripts[0]?.path || "";
+    }
+    if (state.startupSelected) select.value = state.startupSelected;
+    await previewStartup();
+  } catch (error) {
+    toast(error.message, "bad");
+  }
+}
+
+async function previewStartup() {
+  const path = state.startupSelected;
+  if (!path) {
+    $("startup-preview").textContent = "没有找到脚本；可点击“新建脚本”创建 start.sh。";
+    return;
+  }
+  try {
+    const data = await api("GET", `/api/files/read?path=${encodeURIComponent(path)}`);
+    $("startup-preview").textContent = data.content || "（空文件）";
+  } catch (error) {
+    $("startup-preview").textContent = error.message;
+  }
+}
+
+async function newStartupScript() {
+  const name = window.prompt("新启动脚本名称", "start.sh");
+  if (!name) return;
+  try {
+    const path = await api("POST", "/api/files/write", { path: name, content: "#!/usr/bin/env bash\ncd \"$(dirname \"$0\")\"\n\n" });
+    await loadStartup();
+    state.startupSelected = path.path;
+    await previewStartup();
+    await openEditor(path.path);
+    await loadFiles(state.filePath);
+    toast("启动脚本已创建，可继续编辑", "good");
+  } catch (error) {
+    toast(error.message, "bad");
+  }
+}
+
+/* ---------------- Certificates ---------------- */
+
+function renderCert(data) {
+  $("cert-type").textContent = data.custom ? "自定义证书" : "自签证书";
+  $("cert-fingerprint").textContent = data.fingerprint || "–";
+  $("cert-path").textContent = data.cert_path || "–";
+  if (state.me) {
+    state.me.cert_custom = data.custom;
+    state.me.cert_fingerprint = data.fingerprint;
+  }
+  $("me-line").textContent = `${state.me?.username || "admin"} · 面板 v${state.me?.version || ""}${state.me?.cert_custom ? " · 自定义证书" : ""}`;
+}
+
+async function loadCert() {
+  try {
+    renderCert(await api("GET", "/api/cert"));
+  } catch (error) {
+    toast(error.message, "bad");
+  }
+}
+
+async function readCertFile(input, target) {
+  const file = input.files && input.files[0];
+  if (!file) return;
+  try {
+    target.value = await file.text();
+    toast(`已读取 ${file.name}`, "good");
+  } catch (error) {
+    toast(error.message, "bad");
+  }
+}
+
+async function installCert() {
+  const cert = $("cert-pem").value.trim();
+  const key = $("cert-key").value.trim();
+  if (!cert || !key) {
+    toast("请提供证书和私钥 PEM 内容", "bad");
+    return;
+  }
+  try {
+    const data = await api("POST", "/api/cert", { cert, key });
+    renderCert(data);
+    $("cert-key").value = "";
+    toast("证书已安装并生效；请刷新页面并按浏览器提示信任新证书", "good");
+  } catch (error) {
+    toast(error.message, "bad");
+  }
+}
+
+async function resetCert() {
+  if (!window.confirm("确定恢复自签证书吗？自定义证书文件会被移除。")) return;
+  try {
+    const data = await api("POST", "/api/cert/reset");
+    renderCert(data);
+    toast("已恢复自签证书；请刷新页面并重新信任证书", "good");
+  } catch (error) {
+    toast(error.message, "bad");
+  }
+}
+
+/* ---------------- Terminal ---------------- */
+
+const GAME_PRESETS = [
+  { label: "list", cmd: "list" },
+  { label: "tps", cmd: "tps" },
+  { label: "save-all", cmd: "save-all" },
+  { label: "save-off", cmd: "save-off" },
+  { label: "save-on", cmd: "save-on" },
+  { label: "whitelist list", cmd: "whitelist list" },
+  { label: "time set day", cmd: "time set day" },
+  { label: "weather clear", cmd: "weather clear" },
+  { label: "say 公告", fill: "say " },
+  { label: "op 玩家", fill: "op " },
+  { label: "kick 玩家", fill: "kick " },
+  { label: "whitelist add", fill: "whitelist add " },
+  { label: "stop", cmd: "stop" },
+];
+
+const SHELL_PRESETS = [
+  { label: "ls -la", cmd: "ls -la" },
+  { label: "磁盘占用", cmd: "du -sh * 2>/dev/null | sort -h | tail -20" },
+  { label: "内存", cmd: "free -m" },
+  { label: "磁盘空间", cmd: "df -h ." },
+  { label: "进程", cmd: "ps aux | grep -E 'horizon|frp|java' | grep -v grep" },
+  { label: "最新日志", cmd: "tail -n 100 logs/latest.log" },
+  { label: "服务器状态", cmd: "./horizon-server --dir . status" },
+  { label: "游戏备份", cmd: "./horizon-server --dir . backup" },
+];
+
+function activeTerminalInfo() {
+  return state.terminals.find((terminal) => terminal.id === state.activeTerminal) || null;
+}
+
+function renderTerminalTabs() {
+  const box = $("terminal-tabs");
+  box.replaceChildren();
+  for (const terminal of state.terminals) {
+    const tab = document.createElement("div");
+    tab.className = `terminal-tab${terminal.id === state.activeTerminal ? " active" : ""}`;
+    tab.dataset.id = terminal.id;
+    const name = document.createElement("button");
+    name.type = "button";
+    name.className = `tab-name${terminal.running ? " running" : ""}`;
+    name.textContent = terminal.name;
+    name.title = terminal.command || terminal.kind;
+    name.addEventListener("click", () => switchTerminal(terminal.id));
+    const close = document.createElement("button");
+    close.type = "button";
+    close.className = "tab-close";
+    close.textContent = "×";
+    close.title = "关闭终端";
+    close.addEventListener("click", (event) => {
+      event.stopPropagation();
+      closeTerminal(terminal.id);
+    });
+    tab.append(name, close);
+    box.append(tab);
+  }
+}
+
+function renderPresets() {
+  const terminal = activeTerminalInfo();
+  const box = $("terminal-presets");
+  box.replaceChildren();
+  if (!terminal) return;
+  const presets = terminal.kind === "game" ? GAME_PRESETS : SHELL_PRESETS;
+  for (const preset of presets) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = preset.label;
+    button.title = preset.fill ? "点击填入命令" : "点击发送";
+    button.addEventListener("click", () => {
+      if (preset.fill) {
+        $("terminal-input").value = preset.fill;
+        $("terminal-input").focus();
+      } else {
+        sendTerminalLine(preset.cmd);
+      }
+    });
+    box.append(button);
+  }
+}
+
+function updateTerminalMeta() {
+  const terminal = activeTerminalInfo();
+  if (!terminal) {
+    $("terminal-name-label").textContent = "未选择终端";
+    $("terminal-status").textContent = "";
+    $("terminal-stop").disabled = true;
+    $("terminal-restart").disabled = true;
+    return;
+  }
+  $("terminal-name-label").textContent = `${terminal.name}${terminal.command ? ` · ${terminal.command}` : ""}`;
+  $("terminal-status").textContent = terminal.kind === "game"
+    ? "游戏控制台"
+    : terminal.running ? "运行中" : (terminal.exit || "已停止");
+  const isShell = terminal.kind !== "game";
+  $("terminal-stop").disabled = !isShell || !terminal.running;
+  $("terminal-restart").disabled = !isShell;
+}
+
+function switchTerminal(id) {
+  state.activeTerminal = id;
+  state.historyIndex = -1;
+  renderTerminalTabs();
+  updateTerminalMeta();
+  renderPresets();
+  loadTerminalOutput();
+}
+
+async function loadTerminals(autoCreate = false) {
+  try {
+    const data = await api("GET", "/api/terminals");
+    state.terminals = data.terminals || [];
+    if (!state.terminals.length && autoCreate && !state.autoTerminalTried) {
+      state.autoTerminalTried = true;
+      await createTerminal("game", "游戏控制台", "");
+      return;
+    }
+    if (!state.terminals.some((terminal) => terminal.id === state.activeTerminal)) {
+      state.activeTerminal = state.terminals[0]?.id || null;
+    }
+    renderTerminalTabs();
+    updateTerminalMeta();
+    renderPresets();
+    if (state.activeTerminal) loadTerminalOutput();
+  } catch (error) {
+    toast(error.message, "bad");
+  }
+}
+
+async function createTerminal(kind, name, command) {
+  try {
+    const data = await api("POST", "/api/terminals", { name, kind, command });
+    state.activeTerminal = data.terminal.id;
+    state.autoTerminalTried = true;
+    await loadTerminals();
+    toast(`${data.terminal.name} 已创建`, "good");
+  } catch (error) {
+    toast(error.message, "bad");
+  }
+}
+
+async function closeTerminal(id) {
+  const terminal = state.terminals.find((item) => item.id === id);
+  if (!terminal) return;
+  if (!window.confirm(`关闭终端“${terminal.name}”？${terminal.kind === "shell" ? "\n其中的进程会停止。" : ""}`)) return;
+  try {
+    await api("POST", "/api/terminal/close", { id });
+    if (state.activeTerminal === id) state.activeTerminal = null;
+    state.terminals = state.terminals.filter((item) => item.id !== id);
+    if (!state.activeTerminal) state.activeTerminal = state.terminals[0]?.id || null;
+    renderTerminalTabs();
+    updateTerminalMeta();
+    renderPresets();
+    if (state.activeTerminal) await loadTerminalOutput();
+    else $("terminal-output").textContent = "";
+    toast("终端已关闭", "good");
+  } catch (error) {
+    toast(error.message, "bad");
+  }
+}
+
+async function loadTerminalOutput() {
+  if (state.terminalBusy) return;
+  const id = state.activeTerminal;
+  if (!id) return;
+  state.terminalBusy = true;
+  const output = $("terminal-output");
+  const atBottom = output.scrollHeight - output.scrollTop - output.clientHeight < 90;
+  try {
+    const data = await api("GET", `/api/terminal/output?id=${encodeURIComponent(id)}&lines=500`);
+    if (state.activeTerminal !== id) return;
+    const terminal = data.terminal;
+    const index = state.terminals.findIndex((item) => item.id === id);
+    if (index >= 0) state.terminals[index] = terminal;
+    $("terminal-output").textContent = (data.lines || []).join("\n") || "（暂无输出）";
+    if (atBottom) output.scrollTop = output.scrollHeight;
+    updateTerminalMeta();
+    const tabName = document.querySelector(`.terminal-tab[data-id="${CSS.escape(id)}"] .tab-name`);
+    if (tabName) tabName.classList.toggle("running", Boolean(terminal.running));
+  } catch (error) {
+    if (state.page === "terminals") $("terminal-status").textContent = error.message;
+  } finally {
+    state.terminalBusy = false;
+  }
+}
+
+async function sendTerminalLine(line) {
+  const id = state.activeTerminal;
+  if (!id) {
+    toast("请先创建或选择一个终端", "bad");
+    return;
+  }
+  const text = (line ?? "").trim();
+  if (!text) return;
+  try {
+    const data = await api("POST", "/api/terminal/input", { id, line: text });
+    state.terminalHistory.push(text);
+    if (state.terminalHistory.length > 80) state.terminalHistory.shift();
+    state.historyIndex = -1;
+    $("terminal-input").value = "";
+    if (data.output) {
+      const output = $("terminal-output");
+      output.textContent += `${output.textContent ? "\n" : ""}> ${text}\n${data.output}`;
+      output.scrollTop = output.scrollHeight;
+    }
+    setTimeout(loadTerminalOutput, 180);
+  } catch (error) {
+    toast(error.message, "bad");
+  }
+}
+
+async function terminalAction(action) {
+  const id = state.activeTerminal;
+  if (!id) return;
+  try {
+    const data = await api("POST", `/api/terminal/${action}`, { id });
+    if (data.terminal) {
+      const index = state.terminals.findIndex((item) => item.id === id);
+      if (index >= 0) state.terminals[index] = data.terminal;
+    }
+    updateTerminalMeta();
+    toast(action === "stop" ? "已发送停止信号" : "已重启进程", "good");
+    setTimeout(loadTerminalOutput, 250);
+  } catch (error) {
+    toast(error.message, "bad");
+  }
+}
+
+/* ---------------- Logs ---------------- */
+
+async function loadLogs() {
+  const lines = Math.max(10, Math.min(2000, Number($("logs-lines").value) || 200));
+  try {
+    const data = await api("GET", `/api/logs?lines=${lines}`);
+    $("logs-text").textContent = data.logs || "暂无日志。";
+  } catch (error) {
+    $("logs-text").textContent = error.message;
+  }
+}
+
+/* ---------------- Events ---------------- */
 
 function bindEvents() {
   $("login-form").addEventListener("submit", async (event) => {
@@ -408,8 +1302,8 @@ function bindEvents() {
       state.me = me;
       if (me.must_change_password) showChange();
       else showApp();
-    } catch (e) {
-      $("login-error").textContent = e.message;
+    } catch (error) {
+      $("login-error").textContent = error.message;
       $("login-error").hidden = false;
     }
   });
@@ -429,8 +1323,8 @@ function bindEvents() {
       state.me.must_change_password = false;
       toast("密码已修改", "good");
       showApp();
-    } catch (e) {
-      $("change-error").textContent = e.message;
+    } catch (error) {
+      $("change-error").textContent = error.message;
       $("change-error").hidden = false;
     }
   });
@@ -454,6 +1348,8 @@ function bindEvents() {
   $("stop").addEventListener("click", () => serverAction("stop"));
   $("restart").addEventListener("click", () => serverAction("restart"));
   $("dash-logs-refresh").addEventListener("click", loadDashboardLogs);
+
+  // Files
   $("logs-refresh").addEventListener("click", loadLogs);
   $("logs-lines").addEventListener("change", loadLogs);
   $("files-refresh").addEventListener("click", () => loadFiles(state.filePath));
@@ -464,17 +1360,140 @@ function bindEvents() {
     loadFiles(parts.join("/"));
   });
   $("files-new").addEventListener("click", newFile);
-  $("editor-save").addEventListener("click", saveEditor);
-  $("editor-text").addEventListener("input", () => {
-    $("editor-state").textContent = "有未保存修改";
+  $("files-mkdir").addEventListener("click", newFolder);
+  $("files-upload").addEventListener("click", () => $("file-upload").click());
+  $("file-upload").addEventListener("change", async (event) => {
+    await uploadFiles(event.target.files);
+    event.target.value = "";
   });
+  $("files-archive").addEventListener("click", () => {
+    const name = state.filePath ? `${state.filePath.split("/").pop()}.zip` : "server.zip";
+    downloadArchive(state.filePath, name);
+  });
+
+  // Editor modal
+  $("editor-save").addEventListener("click", saveEditor);
+  $("editor-close").addEventListener("click", closeEditorModal);
+  $("editor-text").addEventListener("input", () => {
+    captureEditor();
+    refreshEditorHighlight();
+    renderEditorTabs();
+  });
+  $("editor-text").addEventListener("scroll", () => {
+    syncCodeScroll($("editor-text"), $("editor-highlight"), $("editor-gutter"));
+  });
+  $("editor-modal").addEventListener("click", (event) => {
+    if (event.target === $("editor-modal")) closeEditorModal();
+  });
+
+  // Config editor
   $("config-reload").addEventListener("click", loadConfigEditor);
   $("config-save").addEventListener("click", saveConfigEditor);
+  $("config-text").addEventListener("input", refreshConfigHighlight);
+  $("config-text").addEventListener("scroll", () => {
+    syncCodeScroll($("config-text"), $("config-highlight"), $("config-gutter"));
+  });
   $("settings-form").addEventListener("submit", saveSettings);
+
+  // Startup
+  $("startup-refresh").addEventListener("click", loadStartup);
+  $("startup-select").addEventListener("change", () => {
+    state.startupSelected = $("startup-select").value;
+    previewStartup();
+  });
+  $("startup-open").addEventListener("click", () => {
+    if (state.startupSelected) openEditor(state.startupSelected);
+  });
+  $("startup-new").addEventListener("click", newStartupScript);
+
+  // Certificate
+  $("cert-file").addEventListener("change", () => readCertFile($("cert-file"), $("cert-pem")));
+  $("cert-key-file").addEventListener("change", () => readCertFile($("cert-key-file"), $("cert-key")));
+  $("cert-install").addEventListener("click", installCert);
+  $("cert-reset").addEventListener("click", resetCert);
+
+  // Terminal
+  $("terminal-new-game").addEventListener("click", () => createTerminal("game", "游戏控制台", ""));
+  $("terminal-new-shell").addEventListener("click", () => {
+    $("terminal-create").hidden = false;
+    $("terminal-kind").value = "shell";
+    $("terminal-name").value = "";
+    $("terminal-command").value = "";
+    $("terminal-name").focus();
+  });
+  $("terminal-create-cancel").addEventListener("click", () => { $("terminal-create").hidden = true; });
+  $("terminal-create-go").addEventListener("click", async () => {
+    const kind = $("terminal-kind").value;
+    const name = $("terminal-name").value.trim();
+    const command = kind === "game" ? "" : $("terminal-command").value.trim();
+    if (kind === "shell" && !command && !name) {
+      toast("给终端起个名称，或填写启动命令", "bad");
+      return;
+    }
+    await createTerminal(kind, name, command);
+    $("terminal-create").hidden = true;
+  });
+  $("terminal-form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    sendTerminalLine($("terminal-input").value);
+  });
+  $("terminal-stop").addEventListener("click", () => terminalAction("stop"));
+  $("terminal-restart").addEventListener("click", () => terminalAction("restart"));
+  $("terminal-clear").addEventListener("click", () => {
+    const output = $("terminal-output");
+    output.scrollTop = output.scrollHeight;
+  });
+  $("terminal-input").addEventListener("keydown", (event) => {
+    if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
+    event.preventDefault();
+    if (!state.terminalHistory.length) return;
+    if (event.key === "ArrowUp") {
+      if (state.historyIndex < 0) state.historyIndex = state.terminalHistory.length - 1;
+      else if (state.historyIndex > 0) state.historyIndex--;
+    } else {
+      if (state.historyIndex < 0) return;
+      state.historyIndex++;
+      if (state.historyIndex >= state.terminalHistory.length) {
+        state.historyIndex = -1;
+        $("terminal-input").value = "";
+        return;
+      }
+    }
+    $("terminal-input").value = state.terminalHistory[state.historyIndex] || "";
+  });
+
+  // Account
+  $("account-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    $("account-state").textContent = "";
+    const current = $("account-current").value;
+    const next = $("account-new").value;
+    if (next !== $("account-confirm").value) {
+      toast("两次输入的新密码不一致", "bad");
+      return;
+    }
+    try {
+      await api("POST", "/api/change-password", { current, new: next });
+      $("account-current").value = "";
+      $("account-new").value = "";
+      $("account-confirm").value = "";
+      $("account-state").textContent = "密码已修改";
+      toast("管理员密码已修改", "good");
+    } catch (error) {
+      toast(error.message, "bad");
+    }
+  });
+
+  // Escape closes the editor modal.
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && !$("editor-modal").hidden) closeEditorModal();
+  });
 }
 
 async function boot() {
   bindEvents();
+  $("config-gutter").textContent = "1";
+  refreshConfigHighlight();
   try {
     const response = await rawFetch("GET", "/api/me");
     if (!response.ok) {
