@@ -25,6 +25,7 @@
     <button class="primary wide" type="submit">登录</button>
     <p id="login-error" class="error" hidden></p>
     <p class="hint">首次运行账户为 <code>admin</code> / <code>admin</code>，登录后必须修改密码。</p>
+    <p class="hint">连续 5 次登录失败将锁定 10 分钟。</p>
     <p class="hint"><a href="/api/cert.pem">下载当前证书</a> · 浏览器首次访问需要信任证书</p>
   </form>
 </main>
@@ -56,6 +57,7 @@
       <button type="button" data-page="dashboard" class="active"><span>◈</span>仪表盘</button>
       <button type="button" data-page="files"><span>▤</span>文件管理</button>
       <button type="button" data-page="terminals"><span>⌘</span>终端</button>
+      <button type="button" data-page="gateways"><span>⇄</span>跨版本组件</button>
       <button type="button" data-page="startup"><span>▶</span>启动脚本</button>
       <button type="button" data-page="config"><span>✎</span>配置文件</button>
       <button type="button" data-page="settings"><span>⚙</span>服务器设置</button>
@@ -169,6 +171,24 @@
       </article>
     </section>
 
+    <section data-page="gateways" class="page" hidden>
+      <article class="card">
+        <header class="card-head">
+          <h2>跨版本 Java 组件</h2>
+          <button id="gateways-refresh" class="ghost small" type="button">刷新</button>
+        </header>
+        <p class="hint">管理 ViaProxy（Java 版跨版本代理）和 Geyser（基岩版入口）。组件使用 <code>gateways/</code> 下的 JAR、配置和日志；启动前需要 Java 21（可放在 <code>gateways/java</code>）。</p>
+        <div id="gateways-list" class="gateway-list"><p class="muted">加载中…</p></div>
+      </article>
+      <article class="card">
+        <header class="card-head">
+          <h2>组件日志</h2>
+          <span id="gateway-log-name" class="muted small"></span>
+        </header>
+        <pre id="gateway-logs" class="log tall">点击某个组件的“查看日志”后在这里显示。</pre>
+      </article>
+    </section>
+
     <section data-page="startup" class="page" hidden>
       <article class="card">
         <header class="card-head">
@@ -228,6 +248,20 @@
           <div class="form-actions">
             <button class="primary" type="submit">保存设置</button>
             <span id="settings-state" class="muted small"></span>
+          </div>
+        </form>
+      </article>
+
+      <article class="card narrow">
+        <header class="card-head"><h2>控制面板端口</h2></header>
+        <form id="panel-port-form" class="settings">
+          <label>监听端口
+            <input id="set-panel-port" type="number" min="1" max="65535" step="1" value="8443">
+          </label>
+          <p class="hint">当前监听 <code id="panel-bind-current">–</code>。保存后写入 <code>.horizon-panel/bind</code>，重启控制面板后生效；若启动命令额外传了 <code>--bind</code>，启动参数优先。</p>
+          <div class="form-actions">
+            <button class="primary" type="submit">保存端口</button>
+            <span id="panel-port-state" class="muted small"></span>
           </div>
         </form>
       </article>

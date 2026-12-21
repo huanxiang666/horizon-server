@@ -7,7 +7,9 @@
 
 mod auth;
 mod files;
+mod gateways;
 mod http;
+mod panel_config;
 mod server;
 mod terminal;
 mod tls;
@@ -55,11 +57,13 @@ struct Panel {
     tls_config: Arc<RwLock<Arc<ServerConfig>>>,
     job: Mutex<Job>,
     terminals: terminal::Manager,
+    gateways: gateways::Manager,
+    configured_bind: Mutex<SocketAddr>,
 }
 
 fn main() {
     let mut dir = PathBuf::from(".");
-    let mut bind: SocketAddr = "0.0.0.0:8443".parse().expect("default bind");
+    let mut bind: Option<SocketAddr> = None;
     let mut reset_password = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -76,13 +80,13 @@ fn main() {
                     eprintln!("--bind 需要 ADDR:PORT");
                     std::process::exit(2);
                 };
-                bind = match value.parse() {
+                bind = Some(match value.parse() {
                     Ok(address) => address,
                     Err(_) => {
-                        eprintln!("--bind 格式应为 0.0.0.0:8443 或 127.0.0.1:8443");
+                        eprintln!("--bind 格式应为 0.0.0.0:8005 或 127.0.0.1:8005");
                         std::process::exit(2);
                     }
-                };
+                });
             }
             "--reset-password" => reset_password = true,
             "--help" | "-h" => {
@@ -111,15 +115,15 @@ fn print_help() {
         "horizon-panel {VERSION} — Horizon 服务器 HTTPS 控制面板\n\n\
          用法: horizon-panel [--dir 服务器目录] [--bind 地址:端口] [--reset-password]\n\n\
            --dir DIR          服务器目录（默认当前目录）\n\
-           --bind ADDR:PORT   监听地址（默认 0.0.0.0:8443，HTTPS 自签证书）\n\
+           --bind ADDR:PORT   监听地址；默认读取 .horizon-panel/bind，否则 0.0.0.0:8443\n\
            --reset-password   把管理员账户重置为 admin / admin，并要求下次登录修改\n\
            --help             显示此帮助\n\n\
          首次启动会生成自签证书和默认账户 admin / admin；首次登录必须修改密码。\n\
-         登录后可在“HTTPS 证书”页上传自定义 PEM 证书和私钥，或恢复自签证书。"
+         登录后可在“服务器设置”修改监听端口（重启面板生效），在“HTTPS 证书”页切换证书。"
     );
 }
 
-fn run(dir: PathBuf, bind: SocketAddr, reset_password: bool) -> Result<(), String> {
+fn run(dir: PathBuf, bind: Option<SocketAddr>, reset_password: bool) -> Result<(), String> {
     let dir = std::fs::canonicalize(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let auth = Auth::load_or_create(&dir)?;
     if reset_password {
@@ -127,6 +131,11 @@ fn run(dir: PathBuf, bind: SocketAddr, reset_password: bool) -> Result<(), Strin
         println!("管理员账户已重置为 admin / admin；下次登录必须修改密码。");
         return Ok(());
     }
+    let bind = match bind {
+        Some(bind) => bind,
+        None => panel_config::load_bind(&dir)?
+            .unwrap_or_else(|| "0.0.0.0:8443".parse().expect("default bind")),
+    };
     let identity = tls::load_or_generate(&dir, Some(bind.ip()))?;
     let cert_path = identity.cert_path.clone();
     let fingerprint = identity.fingerprint.clone();
@@ -141,6 +150,8 @@ fn run(dir: PathBuf, bind: SocketAddr, reset_password: bool) -> Result<(), Strin
         tls_config,
         job: Mutex::new(Job::default()),
         terminals: terminal::Manager::new(),
+        gateways: gateways::Manager::new(),
+        configured_bind: Mutex::new(bind),
     });
     let handler: Arc<dyn Fn(&Request) -> Response + Send + Sync> = {
         let state = state.clone();
@@ -214,6 +225,26 @@ fn route(state: &Arc<Panel>, request: &Request) -> Response {
     match (method, path) {
         ("GET", "/api/status") => Response::json(200, &server::status(&state.dir)),
         ("GET", "/api/job") => Response::json(200, &job_json(state)),
+        ("POST", "/api/panel/bind") => set_panel_bind(state, request),
+        ("GET", "/api/gateways") => {
+            Response::json(200, &json!({ "components": state.gateways.statuses(&state.dir) }))
+        }
+        ("GET", "/api/gateways/logs") => {
+            let Some(id) = request.param("component") else {
+                return Response::error(400, "缺少 component");
+            };
+            let lines = request
+                .param("lines")
+                .and_then(|value| value.parse::<usize>().ok())
+                .unwrap_or(200);
+            match state.gateways.logs(&state.dir, &id, lines) {
+                Ok(logs) => Response::json(200, &json!({ "logs": logs })),
+                Err(error) => Response::error(400, &error),
+            }
+        }
+        ("POST", "/api/gateways/start") => gateway_control(state, request, "start"),
+        ("POST", "/api/gateways/stop") => gateway_control(state, request, "stop"),
+        ("POST", "/api/gateways/restart") => gateway_control(state, request, "restart"),
         ("POST", "/api/server/start") => start_job(state, "start"),
         ("POST", "/api/server/stop") => start_job(state, "stop"),
         ("POST", "/api/server/restart") => start_job(state, "restart"),
@@ -354,6 +385,7 @@ fn route(state: &Arc<Panel>, request: &Request) -> Response {
 
 fn me_json(state: &Arc<Panel>, must_change: bool) -> Response {
     let tls = state.tls.lock().unwrap_or_else(|p| p.into_inner());
+    let configured_bind = state.configured_bind.lock().unwrap_or_else(|p| p.into_inner());
     Response::json(
         200,
         &json!({
@@ -361,6 +393,7 @@ fn me_json(state: &Arc<Panel>, must_change: bool) -> Response {
             "must_change_password": must_change,
             "version": VERSION,
             "bind": state.bind.to_string(),
+            "configured_bind": configured_bind.to_string(),
             "server_dir": state.dir.display().to_string(),
             "cert_fingerprint": tls.fingerprint,
             "cert_path": tls.cert_path.display().to_string(),
@@ -537,7 +570,16 @@ fn login(state: &Arc<Panel>, request: &Request) -> Response {
             "Set-Cookie",
             format!("{COOKIE}={token}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=604800"),
         ),
-        Err(error) => Response::error(401, &error),
+        Err(error) => {
+            let mut response = Response::error(
+                if error.retry_after_seconds.is_some() { 429 } else { 401 },
+                &error.message,
+            );
+            if let Some(seconds) = error.retry_after_seconds {
+                response = response.with("Retry-After", seconds.to_string());
+            }
+            response
+        }
     }
 }
 
@@ -563,6 +605,53 @@ fn change_password(state: &Arc<Panel>, request: &Request) -> Response {
             200,
             &json!({ "ok": true, "must_change_password": state.auth.must_change() }),
         ),
+        Err(error) => Response::error(400, &error),
+    }
+}
+
+fn set_panel_bind(state: &Arc<Panel>, request: &Request) -> Response {
+    let body = match json_body(request) {
+        Ok(body) => body,
+        Err(error) => return Response::error(400, &error),
+    };
+    let Some(port) = body.get("port").and_then(Value::as_u64) else {
+        return Response::error(400, "缺少端口；{\"port\": 8005}");
+    };
+    if !(1..=65535).contains(&port) {
+        return Response::error(400, "监听端口必须在 1～65535 之间。");
+    }
+    let new_bind = SocketAddr::new(state.bind.ip(), port as u16);
+    if let Err(error) = panel_config::save_bind(&state.dir, new_bind) {
+        return Response::error(500, &error);
+    }
+    *state.configured_bind.lock().unwrap_or_else(|p| p.into_inner()) = new_bind;
+    let restart_required = new_bind != state.bind;
+    Response::json(
+        200,
+        &json!({
+            "ok": true,
+            "bind": new_bind.to_string(),
+            "current": state.bind.to_string(),
+            "restart_required": restart_required,
+            "message": if restart_required {
+                format!("端口已保存为 {port}；重启控制面板后生效。")
+            } else {
+                format!("当前已在 {port} 端口上运行。")
+            }
+        }),
+    )
+}
+
+fn gateway_control(state: &Arc<Panel>, request: &Request, action: &str) -> Response {
+    let body = match json_body(request) {
+        Ok(body) => body,
+        Err(error) => return Response::error(400, &error),
+    };
+    let Some(component) = body.get("component").and_then(Value::as_str) else {
+        return Response::error(400, "缺少 component");
+    };
+    match state.gateways.control(&state.dir, component, action) {
+        Ok(status) => Response::json(200, &json!({ "ok": true, "component": status })),
         Err(error) => Response::error(400, &error),
     }
 }

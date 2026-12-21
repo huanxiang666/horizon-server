@@ -5,6 +5,7 @@ const PAGES = {
   dashboard: ["仪表盘", "服务器运行状态、资源使用和最近日志"],
   files: ["文件管理", "浏览、上传、下载、重命名和打包服务器文件"],
   terminals: ["终端", "游戏控制台与多个自定义终端（Shell、frp 等）"],
+  gateways: ["跨版本组件", "管理 ViaProxy 与 Geyser Java 组件的启停、日志和配置"],
   startup: ["启动脚本", "查看和修改服务器目录中的启动脚本"],
   config: ["配置文件", "直接编辑 server.toml，保存后重启生效"],
   settings: ["服务器设置", "崩溃自动重启、内存与 CPU 使用上限"],
@@ -36,6 +37,10 @@ const state = {
   terminalHistory: [],
   historyIndex: -1,
   autoTerminalTried: false,
+  gateways: [],
+  gatewayLogId: null,
+  gatewayLogName: "",
+  gatewayTimer: null,
 };
 
 async function rawFetch(method, path, body) {
@@ -83,6 +88,7 @@ function toast(message, kind = "") {
 function showLogin() {
   stopPolling();
   stopTerminalPolling();
+  stopGatewayPolling();
   $("login").hidden = false;
   $("change").hidden = true;
   $("app").hidden = true;
@@ -94,6 +100,7 @@ function showLogin() {
 function showChange() {
   stopPolling();
   stopTerminalPolling();
+  stopGatewayPolling();
   $("login").hidden = true;
   $("change").hidden = false;
   $("app").hidden = true;
@@ -151,6 +158,12 @@ function switchPage(page, force = false) {
   $("page-lead").textContent = PAGES[page][1];
   if (page === "terminals") startTerminalPolling();
   else stopTerminalPolling();
+  if (page === "gateways") {
+    loadGateways();
+    startGatewayPolling();
+  } else {
+    stopGatewayPolling();
+  }
   if (page === "dashboard") loadDashboardLogs();
   if (page === "files") loadFiles(state.filePath);
   if (page === "terminals") loadTerminals(!state.autoTerminalTried);
@@ -897,7 +910,32 @@ async function loadSettings() {
     const cpu = Number(engine.cpu_limit_percent || 0);
     $("set-cpu-on").checked = cpu > 0;
     $("set-cpu").value = cpu > 0 ? cpu : 50;
+    state.me = await api("GET", "/api/me");
+    $("panel-bind-current").textContent = state.me.bind || "–";
+    const configured = state.me.configured_bind || state.me.bind || "";
+    const match = /:(\d+)$/.exec(configured);
+    if (match) $("set-panel-port").value = match[1];
   } catch (error) {
+    toast(error.message, "bad");
+  }
+}
+
+async function savePanelPort(event) {
+  event.preventDefault();
+  const port = Number($("set-panel-port").value);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    $("panel-port-state").textContent = "端口必须是 1～65535 的整数";
+    return;
+  }
+  $("panel-port-state").textContent = "正在保存…";
+  try {
+    const data = await api("POST", "/api/panel/bind", { port });
+    state.me = await api("GET", "/api/me");
+    $("panel-bind-current").textContent = state.me.bind || "–";
+    $("panel-port-state").textContent = data.message || "端口已保存";
+    toast(data.message || "端口已保存", "good");
+  } catch (error) {
+    $("panel-port-state").textContent = "";
     toast(error.message, "bad");
   }
 }
@@ -1284,6 +1322,150 @@ async function loadLogs() {
   }
 }
 
+/* ---------------- Cross-version Java gateways ---------------- */
+
+function stopGatewayPolling() {
+  if (state.gatewayTimer) clearInterval(state.gatewayTimer);
+  state.gatewayTimer = null;
+}
+
+function startGatewayPolling() {
+  stopGatewayPolling();
+  state.gatewayTimer = setInterval(() => {
+    if (state.page !== "gateways" || document.hidden) return;
+    loadGateways(true);
+  }, 4000);
+}
+
+async function loadGateways(silent = false) {
+  try {
+    const data = await api("GET", "/api/gateways");
+    state.gateways = data.components || [];
+    renderGateways();
+    if (state.gatewayLogId) await loadGatewayLogs(true);
+  } catch (error) {
+    if (!silent) toast(error.message, "bad");
+  }
+}
+
+function gatewayFact(dl, label, value) {
+  const dt = document.createElement("dt");
+  dt.textContent = label;
+  const dd = document.createElement("dd");
+  dd.textContent = value;
+  dl.append(dt, dd);
+}
+
+function renderGateways() {
+  const list = $("gateways-list");
+  list.replaceChildren();
+  if (!state.gateways.length) {
+    const empty = document.createElement("p");
+    empty.className = "muted";
+    empty.textContent = "没有发现可管理的跨版本组件。";
+    list.append(empty);
+    return;
+  }
+  for (const g of state.gateways) {
+    const card = document.createElement("article");
+    card.className = "gateway-card";
+    const head = document.createElement("div");
+    head.className = "gateway-head";
+    const title = document.createElement("div");
+    const name = document.createElement("h3");
+    name.textContent = g.name;
+    const desc = document.createElement("p");
+    desc.className = "hint";
+    desc.textContent = g.description || "";
+    title.append(name, desc);
+    const pill = document.createElement("span");
+    pill.className = `pill ${g.running ? "running" : "stopped"}`;
+    pill.textContent = g.running ? (g.pid ? `运行中 · PID ${g.pid}` : "运行中") : (g.installed ? "已停止" : "未安装");
+    head.append(title, pill);
+    card.append(head);
+
+    const facts = document.createElement("dl");
+    facts.className = "facts gateway-facts";
+    gatewayFact(facts, "JAR", g.jar || "—");
+    gatewayFact(facts, "Java", g.java || "未找到 Java");
+    gatewayFact(facts, "Java 版本", g.java_version || "—");
+    if (g.bind) gatewayFact(facts, "监听", g.bind);
+    if (g.backend) gatewayFact(facts, "后端", g.backend);
+    gatewayFact(facts, "配置", g.config);
+    card.append(facts);
+    if (g.error) {
+      const error = document.createElement("p");
+      error.className = "gateway-error";
+      error.textContent = g.error;
+      card.append(error);
+    }
+
+    const actions = document.createElement("div");
+    actions.className = "gateway-actions";
+    const addAction = (label, action, kind) => {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = `${kind} small`;
+      button.textContent = label;
+      button.disabled = !g.installed || !g.java;
+      button.addEventListener("click", () => gatewayAction(g.id, action));
+      actions.append(button);
+    };
+    if (g.running) {
+      addAction("重启", "restart", "ghost");
+      addAction("停止", "stop", "danger");
+    } else {
+      addAction("启动", "start", "primary");
+    }
+    const logButton = document.createElement("button");
+    logButton.type = "button";
+    logButton.className = "ghost small";
+    logButton.textContent = "查看日志";
+    logButton.addEventListener("click", () => {
+      state.gatewayLogId = g.id;
+      state.gatewayLogName = g.name;
+      loadGatewayLogs();
+    });
+    actions.append(logButton);
+    const editButton = document.createElement("button");
+    editButton.type = "button";
+    editButton.className = "ghost small";
+    editButton.textContent = "编辑配置";
+    editButton.disabled = !g.installed;
+    editButton.addEventListener("click", () => openEditor(g.config));
+    actions.append(editButton);
+    card.append(actions);
+    list.append(card);
+  }
+}
+
+async function gatewayAction(id, action) {
+  try {
+    await api("POST", `/api/gateways/${action}`, { component: id });
+    toast(`组件${action === "start" ? "已启动" : action === "stop" ? "已停止" : "已重启"}`, "good");
+    await loadGateways();
+    if (state.gatewayLogId === id) await loadGatewayLogs(true);
+  } catch (error) {
+    toast(error.message, "bad");
+  }
+}
+
+async function loadGatewayLogs(silent = false) {
+  const id = state.gatewayLogId;
+  if (!id) {
+    $("gateway-logs").textContent = "点击某个组件的“查看日志”后在这里显示。";
+    $("gateway-log-name").textContent = "";
+    return;
+  }
+  try {
+    const data = await api("GET", `/api/gateways/logs?component=${encodeURIComponent(id)}&lines=200`);
+    $("gateway-log-name").textContent = state.gatewayLogName;
+    $("gateway-logs").textContent = data.logs || "暂无日志。";
+  } catch (error) {
+    if (!silent) toast(error.message, "bad");
+  }
+}
+
 /* ---------------- Events ---------------- */
 
 function bindEvents() {
@@ -1394,6 +1576,10 @@ function bindEvents() {
     syncCodeScroll($("config-text"), $("config-highlight"), $("config-gutter"));
   });
   $("settings-form").addEventListener("submit", saveSettings);
+  $("panel-port-form").addEventListener("submit", savePanelPort);
+
+  // Cross-version gateways
+  $("gateways-refresh").addEventListener("click", loadGateways);
 
   // Startup
   $("startup-refresh").addEventListener("click", loadStartup);

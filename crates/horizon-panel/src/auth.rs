@@ -21,7 +21,8 @@ pub const USERNAME: &str = "admin";
 pub const DEFAULT_PASSWORD: &str = "admin";
 const SESSION_IDLE: Duration = Duration::from_secs(12 * 60 * 60);
 const SESSION_LIFE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
-const FAILURES_PER_MINUTE: usize = 10;
+const MAX_FAILED_ATTEMPTS: u32 = 5;
+const LOCKOUT: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct AuthFile {
@@ -36,11 +37,48 @@ struct Session {
     used: Instant,
 }
 
+#[derive(Default)]
+struct LoginGate {
+    attempts: u32,
+    locked_until: Option<Instant>,
+}
+
+#[derive(Debug, Clone)]
+pub struct LoginError {
+    pub message: String,
+    pub retry_after_seconds: Option<u64>,
+}
+
+impl LoginError {
+    fn invalid(remaining: u32) -> Self {
+        Self {
+            message: format!("用户名或密码错误。还可尝试 {remaining} 次。"),
+            retry_after_seconds: None,
+        }
+    }
+
+    fn locked(remaining: u64) -> Self {
+        let remaining = remaining.max(1);
+        Self {
+            message: format!("登录失败次数过多，已锁定 10 分钟，请 {remaining} 秒后再试。"),
+            retry_after_seconds: Some(remaining),
+        }
+    }
+}
+
+impl std::fmt::Display for LoginError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for LoginError {}
+
 pub struct Auth {
     path: PathBuf,
     file: Mutex<AuthFile>,
     sessions: Mutex<HashMap<String, Session>>,
-    failures: Mutex<Vec<Instant>>,
+    failures: Mutex<LoginGate>,
 }
 
 impl Auth {
@@ -65,7 +103,7 @@ impl Auth {
             path,
             file: Mutex::new(file),
             sessions: Mutex::new(HashMap::new()),
-            failures: Mutex::new(Vec::new()),
+            failures: Mutex::new(LoginGate::default()),
         })
     }
 
@@ -87,21 +125,34 @@ impl Auth {
         self.file.lock().unwrap_or_else(|p| p.into_inner()).must_change_password
     }
 
-    /// Verify a login and open a session. Errors are shown to the login form.
-    pub fn login(&self, username: &str, password: &str) -> Result<String, String> {
-        let mut failures = self.failures.lock().unwrap_or_else(|p| p.into_inner());
-        failures.retain(|at| at.elapsed() < Duration::from_secs(60));
-        if failures.len() >= FAILURES_PER_MINUTE {
-            return Err("登录失败次数过多，请等待一分钟后再试。".into());
+    /// Verify a login and open a session. Five consecutive failures lock the
+    /// account for ten minutes; a successful login clears the counter.
+    pub fn login(&self, username: &str, password: &str) -> Result<String, LoginError> {
+        self.login_at(username, password, Instant::now())
+    }
+
+    fn login_at(&self, username: &str, password: &str, now: Instant) -> Result<String, LoginError> {
+        let mut gate = self.failures.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(until) = gate.locked_until {
+            if now < until {
+                return Err(LoginError::locked(until.duration_since(now).as_secs()));
+            }
+            gate.locked_until = None;
+            gate.attempts = 0;
         }
         let file = self.file.lock().unwrap_or_else(|p| p.into_inner());
         if username != file.username || !verify_password(password, &file.password_hash) {
-            failures.push(Instant::now());
-            return Err("用户名或密码错误。".into());
+            gate.attempts = gate.attempts.saturating_add(1);
+            if gate.attempts >= MAX_FAILED_ATTEMPTS {
+                gate.locked_until = Some(now + LOCKOUT);
+                return Err(LoginError::locked(LOCKOUT.as_secs()));
+            }
+            return Err(LoginError::invalid(MAX_FAILED_ATTEMPTS - gate.attempts));
         }
         drop(file);
-        failures.clear();
-        drop(failures);
+        gate.attempts = 0;
+        gate.locked_until = None;
+        drop(gate);
         Ok(self.open_session(&self.username()))
     }
 
@@ -244,6 +295,24 @@ mod tests {
         assert!(!auth.must_change());
         assert!(auth.login("admin", "admin").is_err());
         assert!(auth.login("admin", "a-new-password").is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn five_failures_lock_login_for_ten_minutes() {
+        let dir = std::env::temp_dir().join(format!("horizon-panel-auth-lock-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let auth = Auth::load_or_create(&dir).unwrap();
+        let start = Instant::now();
+        for _ in 0..4 {
+            let error = auth.login_at("admin", "wrong", start).unwrap_err();
+            assert!(error.retry_after_seconds.is_none(), "{error}");
+        }
+        let fifth = auth.login_at("admin", "wrong", start).unwrap_err();
+        assert_eq!(fifth.retry_after_seconds, Some(LOCKOUT.as_secs()));
+        let during_lock = auth.login_at("admin", "admin", start + Duration::from_secs(599)).unwrap_err();
+        assert_eq!(during_lock.retry_after_seconds, Some(1));
+        assert!(auth.login_at("admin", "admin", start + LOCKOUT + Duration::from_secs(1)).is_ok());
         let _ = fs::remove_dir_all(&dir);
     }
 }
