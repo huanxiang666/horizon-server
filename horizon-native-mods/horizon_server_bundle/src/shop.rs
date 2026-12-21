@@ -352,14 +352,23 @@ fn buy(
     let shop = {
         let mut state = lock(state);
         ensure(&mut state, host);
-        state
-            .file
-            .as_ref()
-            .and_then(|file| file.shops.iter().find(|shop| shop.pos == pos && shop.dimension == dim).cloned())
+        state.file.as_ref().and_then(|file| {
+            file.shops
+                .iter()
+                .find(|shop| {
+                    shop.dimension == dim
+                        && (shop.pos == pos
+                            || (shop.pos[0] == pos[0]
+                                && shop.pos[1] + 1 == pos[1]
+                                && shop.pos[2] == pos[2]))
+                })
+                .cloned()
+        })
     };
     let Some(shop) = shop else {
         return false;
     };
+    let pos = shop.pos;
     let buyer_name = buyer.name(host).unwrap_or_default();
     if shop.owner_name.eq_ignore_ascii_case(&buyer_name) {
         return false;
