@@ -15,6 +15,7 @@ const state = {
   status: null,
   config: null,
   job: null,
+  lastJobKey: "",
   filePath: "",
   editing: null,
   original: "",

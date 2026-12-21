@@ -176,6 +176,14 @@ fn route(state: &Arc<Panel>, request: &Request) -> Response {
         ("GET", "/favicon.ico") => return Response::text(204, "image/x-icon", ""),
         ("POST", "/api/login") => return login(state, request),
         ("POST", "/api/logout") => return logout(state, request),
+        ("GET", "/api/cert.pem") => {
+            return Response::text(200, "application/x-pem-file", tls::pem(&state.tls.cert_der))
+                .with("Content-Disposition", "attachment; filename=\"horizon-panel-cert.pem\"");
+        }
+        ("GET", "/api/cert.der") => {
+            return Response::bytes(200, "application/pkix-cert", state.tls.cert_der.clone())
+                .with("Content-Disposition", "attachment; filename=\"horizon-panel-cert.der\"");
+        }
         _ => {}
     }
     let token = request.cookie(COOKIE).unwrap_or_default();
@@ -199,14 +207,6 @@ fn route(state: &Arc<Panel>, request: &Request) -> Response {
             );
         }
         ("POST", "/api/change-password") => return change_password(state, request),
-        ("GET", "/api/cert.pem") => {
-            return Response::text(200, "application/x-pem-file", tls::pem(&state.tls.cert_der))
-                .with("Content-Disposition", "attachment; filename=\"horizon-panel-cert.pem\"");
-        }
-        ("GET", "/api/cert.der") => {
-            return Response::bytes(200, "application/pkix-cert", state.tls.cert_der.clone())
-                .with("Content-Disposition", "attachment; filename=\"horizon-panel-cert.der\"");
-        }
         _ => {}
     }
     if must_change {
