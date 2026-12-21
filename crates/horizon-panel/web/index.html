@@ -15,7 +15,7 @@
   <form id="login-form" class="card gate-card">
     <div class="brand-mark">H</div>
     <h1>Horizon 控制面板</h1>
-    <p class="muted">登录后管理服务器、配置文件和资源限制</p>
+    <p class="muted">登录后管理服务器、配置文件、终端和资源限制</p>
     <label>管理员账户
       <input id="login-user" name="username" value="admin" autocomplete="username" required>
     </label>
@@ -25,7 +25,7 @@
     <button class="primary wide" type="submit">登录</button>
     <p id="login-error" class="error" hidden></p>
     <p class="hint">首次运行账户为 <code>admin</code> / <code>admin</code>，登录后必须修改密码。</p>
-    <p class="hint"><a href="/api/cert.pem">下载自签证书</a> · 浏览器首次访问需要信任证书</p>
+    <p class="hint"><a href="/api/cert.pem">下载当前证书</a> · 浏览器首次访问需要信任证书</p>
   </form>
 </main>
 
@@ -55,9 +55,13 @@
     <nav id="nav" class="nav">
       <button type="button" data-page="dashboard" class="active"><span>◈</span>仪表盘</button>
       <button type="button" data-page="files"><span>▤</span>文件管理</button>
+      <button type="button" data-page="terminals"><span>⌘</span>终端</button>
+      <button type="button" data-page="startup"><span>▶</span>启动脚本</button>
       <button type="button" data-page="config"><span>✎</span>配置文件</button>
       <button type="button" data-page="settings"><span>⚙</span>服务器设置</button>
+      <button type="button" data-page="cert"><span>⛨</span>HTTPS 证书</button>
       <button type="button" data-page="logs"><span>≡</span>日志</button>
+      <button type="button" data-page="account"><span>♙</span>账户安全</button>
     </nav>
     <div class="sidebar-foot">
       <div id="me-line" class="muted small"></div>
@@ -114,23 +118,77 @@
           <span id="files-path" class="path">/</span>
           <button id="files-refresh" class="ghost small" type="button">刷新</button>
           <button id="files-new" class="primary small" type="button">新建文件</button>
+          <button id="files-mkdir" class="ghost small" type="button">新建文件夹</button>
+          <button id="files-upload" class="ghost small" type="button">上传文件</button>
+          <input id="file-upload" type="file" multiple hidden>
+          <button id="files-archive" class="ghost small" type="button">打包下载当前目录</button>
         </div>
-        <div class="file-layout">
-          <div class="file-list" id="file-list"></div>
-          <div class="editor" id="editor" hidden>
-            <div class="editor-head">
-              <strong id="editor-path">–</strong>
-              <span id="editor-state" class="muted small"></span>
-              <button id="editor-save" class="primary small" type="button">保存</button>
-            </div>
-            <textarea id="editor-text" spellcheck="false" wrap="off"></textarea>
+        <p class="hint">文件操作范围限制在服务器目录内；右键菜单不可用，请使用每行右侧按钮。上传大文件前请确认磁盘空间。</p>
+        <div class="file-list full" id="file-list"></div>
+      </article>
+    </section>
+
+    <section data-page="terminals" class="page" hidden>
+      <article class="card terminal-card">
+        <div class="terminal-head">
+          <div id="terminal-tabs" class="terminal-tabs"></div>
+          <div class="toolbar">
+            <button id="terminal-new-game" class="primary small" type="button">+ 游戏控制台</button>
+            <button id="terminal-new-shell" class="ghost small" type="button">+ 新建终端</button>
           </div>
         </div>
+        <div id="terminal-create" class="terminal-create" hidden>
+          <label>名称 <input id="terminal-name" placeholder="例如：frp 内网穿透"></label>
+          <label>类型
+            <select id="terminal-kind">
+              <option value="shell">Shell / 自定义程序</option>
+              <option value="game">游戏控制台</option>
+            </select>
+          </label>
+          <label class="grow">启动命令
+            <input id="terminal-command" placeholder="例如 ./frpc -c frpc.toml；留空进入 bash">
+          </label>
+          <button id="terminal-create-go" class="primary small" type="button">创建</button>
+          <button id="terminal-create-cancel" class="ghost small" type="button">取消</button>
+        </div>
+        <div class="terminal-meta">
+          <strong id="terminal-name-label">未选择终端</strong>
+          <span id="terminal-status" class="muted small"></span>
+          <span class="spacer"></span>
+          <button id="terminal-stop" class="ghost small" type="button">停止进程</button>
+          <button id="terminal-restart" class="ghost small" type="button">重启进程</button>
+          <button id="terminal-clear" class="ghost small" type="button">滚动到底部</button>
+        </div>
+        <div id="terminal-presets" class="presets"></div>
+        <pre id="terminal-output" class="terminal-output" aria-live="polite"></pre>
+        <form id="terminal-form" class="terminal-form">
+          <span class="prompt">$</span>
+          <input id="terminal-input" autocomplete="off" spellcheck="false" placeholder="输入命令后回车；↑↓ 可翻历史命令">
+          <button class="primary" type="submit">发送</button>
+        </form>
+      </article>
+    </section>
+
+    <section data-page="startup" class="page" hidden>
+      <article class="card">
+        <header class="card-head">
+          <h2>启动脚本</h2>
+          <button id="startup-new" class="ghost small" type="button">新建脚本</button>
+        </header>
+        <p class="hint">查看和修改服务器目录中的启动脚本。游戏本身由 <code>horizon-server</code> 管理，启动命令为 <code>./horizon-server --dir . start</code>；面板脚本为 <code>start-panel.sh</code>。</p>
+        <div class="toolbar">
+          <label class="inline">脚本
+            <select id="startup-select"></select>
+          </label>
+          <button id="startup-open" class="primary small" type="button">打开编辑</button>
+          <button id="startup-refresh" class="ghost small" type="button">刷新</button>
+        </div>
+        <pre id="startup-preview" class="log tall">加载中…</pre>
       </article>
     </section>
 
     <section data-page="config" class="page" hidden>
-      <article class="card">
+      <article class="card config-card">
         <header class="card-head">
           <h2>server.toml</h2>
           <div class="toolbar">
@@ -139,7 +197,13 @@
           </div>
         </header>
         <p class="hint">直接编辑服务器主配置。保存后需要重启服务器生效；资源上限字段为 <code>engine.memory_limit_mb</code> 与 <code>engine.cpu_limit_percent</code>。</p>
-        <textarea id="config-text" class="code" spellcheck="false" wrap="off"></textarea>
+        <div class="code-editor config-editor" id="config-editor">
+          <pre id="config-gutter" class="gutter" aria-hidden="true"></pre>
+          <div class="code-layer">
+            <pre id="config-highlight" class="highlight" aria-hidden="true"><code id="config-highlight-code"></code></pre>
+            <textarea id="config-text" spellcheck="false" wrap="off"></textarea>
+          </div>
+        </div>
       </article>
     </section>
 
@@ -169,6 +233,35 @@
       </article>
     </section>
 
+    <section data-page="cert" class="page" hidden>
+      <article class="card narrow">
+        <header class="card-head"><h2>HTTPS 证书</h2></header>
+        <dl class="facts">
+          <dt>当前类型</dt><dd id="cert-type">–</dd>
+          <dt>SHA-256 指纹</dt><dd id="cert-fingerprint" class="mono">–</dd>
+          <dt>证书文件</dt><dd id="cert-path" class="mono">–</dd>
+        </dl>
+        <p class="hint">可以上传自己的 PEM 证书和私钥（例如 Let's Encrypt 或域名证书），新连接立即使用新证书；刷新页面后浏览器可能需要重新信任。私钥只保存在服务器目录的 <code>.horizon-panel/</code> 中，不会回传。</p>
+        <label>证书文件（.pem / .crt）
+          <input id="cert-file" type="file" accept=".pem,.crt,.cer,.txt">
+        </label>
+        <label>证书内容（PEM，可包含中间证书）
+          <textarea id="cert-pem" class="cert-text" spellcheck="false" placeholder="-----BEGIN CERTIFICATE-----"></textarea>
+        </label>
+        <label>私钥文件（.pem / .key）
+          <input id="cert-key-file" type="file" accept=".pem,.key,.txt">
+        </label>
+        <label>私钥内容（PEM，未加密）
+          <textarea id="cert-key" class="cert-text" spellcheck="false" placeholder="-----BEGIN PRIVATE KEY-----"></textarea>
+        </label>
+        <div class="form-actions">
+          <button id="cert-install" class="primary" type="button">安装并应用</button>
+          <button id="cert-reset" class="ghost" type="button">恢复自签证书</button>
+          <a class="ghost-link" href="/api/cert.pem">下载当前证书</a>
+        </div>
+      </article>
+    </section>
+
     <section data-page="logs" class="page" hidden>
       <article class="card">
         <div class="toolbar">
@@ -178,7 +271,55 @@
         <pre id="logs-text" class="log tall">加载中…</pre>
       </article>
     </section>
+
+    <section data-page="account" class="page" hidden>
+      <article class="card narrow">
+        <header class="card-head"><h2>修改管理员密码</h2></header>
+        <p class="hint">登录后可以随时修改密码；修改后当前会话保持有效，新登录需要使用新密码。</p>
+        <form id="account-form" class="settings">
+          <label>当前密码
+            <input id="account-current" type="password" autocomplete="current-password" required>
+          </label>
+          <label>新密码（8～128 个字符）
+            <input id="account-new" type="password" autocomplete="new-password" minlength="8" maxlength="128" required>
+          </label>
+          <label>确认新密码
+            <input id="account-confirm" type="password" autocomplete="new-password" minlength="8" maxlength="128" required>
+          </label>
+          <div class="form-actions">
+            <button class="primary" type="submit">修改密码</button>
+            <span id="account-state" class="muted small"></span>
+          </div>
+        </form>
+      </article>
+    </section>
+  </div>
+</div>
+
+<div id="editor-modal" class="modal" hidden>
+  <div class="editor-window" role="dialog" aria-modal="true" aria-label="文件编辑器">
+    <header class="editor-top">
+      <div id="editor-tabs" class="editor-tabs"></div>
+      <div class="editor-actions">
+        <span id="editor-state" class="muted small"></span>
+        <button id="editor-save" class="primary small" type="button">保存</button>
+        <button id="editor-close" class="ghost small" type="button">关闭窗口</button>
+      </div>
+    </header>
+    <div class="editor-meta">
+      <strong id="editor-path">–</strong>
+      <span id="editor-lang" class="lang-badge">text</span>
+    </div>
+    <div class="code-editor editor-surface">
+      <pre id="editor-gutter" class="gutter" aria-hidden="true"></pre>
+      <div class="code-layer">
+        <pre id="editor-highlight" class="highlight" aria-hidden="true"><code id="editor-highlight-code"></code></pre>
+        <textarea id="editor-text" spellcheck="false" wrap="off"></textarea>
+      </div>
+    </div>
   </div>
 </div>
 
 <div id="toast" class="toast" hidden></div>
+</body>
+</html>

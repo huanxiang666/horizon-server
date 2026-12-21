@@ -4,10 +4,12 @@
 
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
 use std::{
+    fs::File,
     io::{BufRead, BufReader, Read, Write},
     net::TcpListener,
+    path::PathBuf,
     sync::{
-        Arc,
+        Arc, RwLock,
         atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
@@ -15,7 +17,8 @@ use std::{
 
 const MAX_HEADER_LINE: usize = 8 << 10;
 const MAX_HEADERS: usize = 64;
-const MAX_BODY: usize = 3 << 20;
+/// Large enough for ordinary plugin/config uploads; the editor itself still caps text at 2 MB.
+pub const MAX_BODY: usize = 128 << 20;
 const MAX_CONNECTIONS: usize = 64;
 
 pub struct Request {
@@ -49,11 +52,17 @@ impl Request {
     }
 }
 
+pub enum Body {
+    Bytes(Vec<u8>),
+    File { path: PathBuf, len: u64 },
+}
+
 pub struct Response {
     pub status: u16,
     pub content_type: &'static str,
     pub headers: Vec<(String, String)>,
-    pub body: Vec<u8>,
+    pub body: Body,
+    pub cleanup: Option<PathBuf>,
 }
 
 impl Response {
@@ -70,7 +79,8 @@ impl Response {
             status,
             content_type,
             headers: Vec::new(),
-            body: body.into().into_bytes(),
+            body: Body::Bytes(body.into().into_bytes()),
+            cleanup: None,
         }
     }
 
@@ -83,8 +93,27 @@ impl Response {
             status,
             content_type,
             headers: Vec::new(),
-            body,
+            body: Body::Bytes(body),
+            cleanup: None,
         }
+    }
+
+    pub fn file(status: u16, content_type: &'static str, path: PathBuf) -> Self {
+        let len = std::fs::metadata(&path).map(|metadata| metadata.len()).unwrap_or(0);
+        Self {
+            status,
+            content_type,
+            headers: Vec::new(),
+            body: Body::File { path, len },
+            cleanup: None,
+        }
+    }
+
+    pub fn temp_file(status: u16, content_type: &'static str, path: PathBuf) -> Self {
+        let cleanup = Some(path.clone());
+        let mut response = Self::file(status, content_type, path);
+        response.cleanup = cleanup;
+        response
     }
 
     pub fn with(mut self, name: &str, value: impl Into<String>) -> Self {
@@ -96,6 +125,7 @@ impl Response {
 fn reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
+        201 => "Created",
         204 => "No Content",
         400 => "Bad Request",
         401 => "Unauthorized",
@@ -172,20 +202,37 @@ pub fn read_request(stream: &mut impl Read) -> Result<Request, Response> {
 }
 
 pub fn write_response(out: &mut impl Write, response: &Response) -> std::io::Result<()> {
+    let length = match &response.body {
+        Body::Bytes(bytes) => bytes.len() as u64,
+        Body::File { len, .. } => *len,
+    };
     let mut head = format!(
         "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'\r\n",
         response.status,
         reason(response.status),
         response.content_type,
-        response.body.len()
+        length
     );
     for (name, value) in &response.headers {
         head.push_str(&format!("{name}: {value}\r\n"));
     }
     head.push_str("\r\n");
-    out.write_all(head.as_bytes())?;
-    out.write_all(&response.body)?;
-    out.flush()
+    let result = (|| -> std::io::Result<()> {
+        out.write_all(head.as_bytes())?;
+        match &response.body {
+            Body::Bytes(bytes) => out.write_all(bytes)?,
+            Body::File { path, len } => {
+                let file = File::open(path)?;
+                let mut file = file.take(*len);
+                std::io::copy(&mut file, out)?;
+            }
+        }
+        out.flush()
+    })();
+    if let Some(path) = &response.cleanup {
+        let _ = std::fs::remove_file(path);
+    }
+    result
 }
 
 fn percent_decode(input: &str) -> String {
@@ -208,10 +255,11 @@ fn percent_decode(input: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Serves the panel over TLS until the listener ends.
+/// Serves the panel over TLS until the listener ends. The certificate config is read for each new
+/// connection, so uploading a custom certificate takes effect without dropping the listener.
 pub fn serve_tls(
     listener: TcpListener,
-    tls: Arc<ServerConfig>,
+    tls: Arc<RwLock<Arc<ServerConfig>>>,
     handler: Arc<dyn Fn(&Request) -> Response + Send + Sync>,
 ) -> std::io::Result<()> {
     let open = Arc::new(AtomicUsize::new(0));
@@ -229,7 +277,8 @@ pub fn serve_tls(
                 let _slot = Slot(open);
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
                 let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
-                let Ok(connection) = ServerConnection::new(tls) else {
+                let config = tls.read().unwrap_or_else(|p| p.into_inner()).clone();
+                let Ok(connection) = ServerConnection::new(config) else {
                     return;
                 };
                 let mut tls = StreamOwned::new(connection, stream);
