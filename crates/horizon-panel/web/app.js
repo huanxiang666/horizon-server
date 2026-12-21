@@ -1320,7 +1320,7 @@ function bindEvents() {
     }
     try {
       await api("POST", "/api/change-password", { current, new: next });
-      state.me.must_change_password = false;
+      state.me = await api("GET", "/api/me");
       toast("密码已修改", "good");
       showApp();
     } catch (error) {
@@ -1487,6 +1487,15 @@ function bindEvents() {
   // Escape closes the editor modal.
   document.addEventListener("keydown", (event) => {
     if (event.key === "Escape" && !$("editor-modal").hidden) closeEditorModal();
+    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") {
+      if (!$("editor-modal").hidden) {
+        event.preventDefault();
+        saveEditor();
+      } else if (state.page === "config") {
+        event.preventDefault();
+        saveConfigEditor();
+      }
+    }
   });
 }
 
