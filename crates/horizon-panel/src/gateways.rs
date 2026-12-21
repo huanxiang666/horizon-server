@@ -104,7 +104,11 @@ impl Manager {
 
     pub fn statuses(&self, dir: &Path) -> Vec<GatewayStatus> {
         self.reap(dir);
-        SPECS.iter().map(|spec| self.status(dir, spec)).collect()
+        SPECS
+            .iter()
+            .map(|spec| self.status(dir, spec))
+            .filter(|status| status.installed || status.running)
+            .collect()
     }
 
     pub fn logs(&self, dir: &Path, id: &str, lines: usize) -> Result<String, String> {

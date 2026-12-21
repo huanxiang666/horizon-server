@@ -38,7 +38,7 @@
 
 面板读取 `gateways/viaproxy` 下的 `ViaProxy-*.jar` 和 `gateways/geyser` 下的 `Geyser-Standalone*.jar`，并在各自目录启动进程；PID 写入 `viaproxy.pid` / `geyser.pid`，日志写入 `run.log`。启动前需要 Java 21+：面板优先使用 `gateways/java/bin/java`，其次使用组件目录的 `jre`，最后查找 `JAVA_HOME` 和 `PATH` 中的 `java`。ViaProxy 3.5 推荐 Java 25，但 Java 21 可以运行。
 
-“跨版本组件”页提供启停、重启、日志查看和配置编辑；配置编辑复用大窗口代码编辑器。Geyser 的 Bedrock 端口默认是 UDP 19132，ViaProxy 的默认监听端口由 `viaproxy.yml` 决定。
+“跨版本组件”页提供启停、重启、日志查看和配置编辑；配置编辑复用大窗口代码编辑器。未安装 JAR 的组件不会出现在列表中。Geyser 的 Bedrock 端口默认是 UDP 19132，ViaProxy 的默认监听端口由 `viaproxy.yml` 决定。
 
 ## 资源上限
 
