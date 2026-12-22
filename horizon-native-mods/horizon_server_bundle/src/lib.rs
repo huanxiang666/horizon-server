@@ -7,6 +7,7 @@ mod economy;
 mod essentials;
 mod floodgate;
 mod gwork;
+mod gwork_names;
 mod menu;
 mod protection;
 mod real_ip;
@@ -85,7 +86,7 @@ impl Hooks for ServerBundle {
         essentials::server_tick(&self.essentials, host, event);
         claims::server_tick(&self.claims, host, event);
         gwork::server_tick(&self.gwork, host, event);
-        protection::server_tick(host, event);
+        protection::server_tick(&self.auth, host, event);
         scoreboard::tick(&self.scoreboard, &self.economy, &self.vip, host, event);
     }
 
@@ -301,6 +302,14 @@ impl Hooks for ServerBundle {
         event: &mut PlayerSwitchHotbarSlotPreEvent,
     ) -> Flow {
         auth::player_switch_hotbar_slot_pre(&self.auth, event)
+    }
+
+    fn living_incoming_damage(
+        &self,
+        level: &mut dyn mod_api::LevelRandomHost,
+        event: &mut mod_api::LivingIncomingDamageEvent<'_>,
+    ) -> Flow {
+        protection::living_incoming_damage(level, event)
     }
 }
 

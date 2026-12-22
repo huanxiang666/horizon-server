@@ -113,6 +113,7 @@ struct Session {
     password_failures: u8,
     real_ip: String,
     username: String,
+    last_bar: Instant,
 }
 
 #[derive(Clone, Debug)]
@@ -267,16 +268,23 @@ fn style_line(line: &str) -> Text {
     let good = ["成功", "正确", "通过", "欢迎回来", "已识别"]
         .iter()
         .any(|word| lower.contains(word));
-    let (color, bold) = if line.starts_with("🍓") {
-        (theme::PINK, true)
-    } else if bad {
+    // Each kind of auth feedback gets its own colour so a glance tells them apart.
+    let (color, bold) = if line.starts_with("❌") || bad {
         (theme::RED, true)
-    } else if good {
+    } else if line.starts_with("✅") || good {
         (theme::GREEN, true)
+    } else if line.starts_with("⚠") {
+        (theme::ORANGE, true)
+    } else if line.starts_with("🍓") {
+        (theme::PINK, true)
     } else {
-        (theme::WHITE, false)
+        (theme::CYAN, bold_hint(line))
     };
     theme::t(line, color, bold)
+}
+
+fn bold_hint(line: &str) -> bool {
+    line.contains("步骤") || line.contains("请输入")
 }
 
 fn send(player: PlayerRef, host: &mut dyn ServerHost, line: impl Into<String>) {
@@ -578,10 +586,10 @@ fn issue_captcha(
     let colors = draw_captcha(&code, &noise);
     let map_id = state.allocate_map_id();
     let mut stack = map_stack(host, map_id)?;
-    let map_name = theme::t("🍓 草莓验证码地图", theme::PINK, true);
+    let map_name = theme::t("🍓 花式生存 · 验证码地图", theme::PINK, true);
     let map_lore = [theme::t(
         "看地图上的 2 位字符 · 输入 /c <字符> 或直接输入",
-        theme::WHITE,
+        theme::CYAN,
         false,
     )];
     if let Err(error) = stack.set_display(host, Some(&map_name), &map_lore) {
@@ -819,6 +827,7 @@ pub fn player_logged_in(
                     password_failures: 0,
                     real_ip,
                     username: event.name.to_string(),
+                last_bar: Instant::now(),
                 },
             );
             drop(state);
@@ -899,15 +908,17 @@ pub fn player_logged_in(
                 password_failures: 0,
                 real_ip,
                 username: event.name.to_string(),
+            last_bar: Instant::now(),
             },
         );
         drop(state);
         grant_flight(host, player, None);
         crate::menu::give_clock(host, player);
+        announce_join(host, player);
         send(
             player,
             host,
-            "已识别本机登录会话（IP 未变），自动登录成功。",
+            "✅ 已识别本机登录会话（IP 未变），自动登录成功。",
         );
         return;
     }
@@ -971,6 +982,7 @@ pub fn player_logged_in(
             password_failures: 0,
             real_ip: real_ip.clone(),
             username: event.name.to_string(),
+        last_bar: Instant::now(),
         },
     );
     let load_error = state.load_error.clone();
@@ -980,18 +992,11 @@ pub fn player_logged_in(
     let _ = teleport_to_spawn(host, player);
 
     if ip_changed {
-        let mut msg = theme::t("🍓 检测到登录地点变化", theme::PINK, true);
-        msg = msg.append(Text::literal("\n")).append(theme::t(
-            "为保护账号，已暂时传送回主城",
-            theme::WHITE,
-            false,
-        ));
-        msg = msg.append(Text::literal("\n")).append(theme::t(
-            "验证成功后将回到原来的位置",
-            theme::LIGHT,
-            false,
-        ));
-        send_styled(player, host, msg);
+        send_styled(
+            player,
+            host,
+            theme::t("⚠ 检测到异地登录，已验证后自动返回原先位置。", theme::ORANGE, true),
+        );
     }
 
     if let Some(error) = load_error {
@@ -1002,52 +1007,30 @@ pub fn player_logged_in(
         );
         return;
     }
+    let prompt = step_prompt(&phase);
     match phase {
-        Phase::CaptchaPending { next } => {
+        Phase::CaptchaPending { next: _ } => {
             let mut state = lock(auth);
             if let Err(error) = issue_captcha(host, player, &mut state, event.player) {
                 log::error!("auth: {error}");
-                tell(player, host, "发送验证码地图失败，请稍后重试。");
+                tell(player, host, "❌ 发送验证码地图失败，请稍后重试。");
             } else {
                 drop(state);
-                let after = match next {
-                    CaptchaNext::Register => "输入 /reg <密码> 或 /r <密码> 注册",
-                    CaptchaNext::Login => "输入 /login <密码> 或 /l <密码> 登录",
-                };
-                let mut msg = theme::t("🍓 甜蜜草莓 · 登录验证 🍓", theme::PINK, true);
-                msg = msg.append(Text::literal("\n")).append(theme::t(
-                    "① 看手中第 9 格地图上的 2 位字符",
-                    theme::WHITE,
-                    false,
-                ));
-                msg = msg.append(Text::literal("\n")).append(theme::t(
-                    "② 直接输入，或 /c <字符>（也支持 c <字符>）",
-                    theme::WHITE,
-                    false,
-                ));
-                msg = msg.append(Text::literal("\n")).append(theme::t(
-                    format!("③ 验证后{after}"),
-                    theme::LIGHT,
-                    false,
-                ));
-                send_styled(player, host, msg);
-                let _ = player.title_times(host, 10, 60, 10);
-                let _ = player.title(host, theme::t("🍓 甜蜜草莓", theme::PINK, true));
+                let _ = player.title_times(host, 10, 70, 10);
+                let _ = player.title(host, theme::t("🍓 花式生存", theme::PINK, true));
                 let _ = player.subtitle(
                     host,
-                    theme::t("看第 9 格地图 · 输入 2 位验证码", theme::WHITE, false),
+                    theme::t("看第 9 格地图 · 输入 2 位验证码", theme::GOLD, true),
                 );
-                let _ = player.action_bar(
-                    host,
-                    theme::t("🍓 验证码在手中地图 · /c <字符>", theme::LIGHT, false),
-                );
+                if let Some(text) = prompt {
+                    actionbar(player, host, text);
+                }
             }
         }
-        Phase::RegisterPending => {
-            send(player, host, "请输入 /reg <密码> 或 /r <密码> 完成注册。");
-        }
-        Phase::LoginPending => {
-            send(player, host, "请输入 /login <密码> 或 /l <密码> 登录。");
+        Phase::RegisterPending | Phase::LoginPending => {
+            if let Some(text) = prompt {
+                actionbar(player, host, text);
+            }
         }
         Phase::Authenticated => {}
     }
@@ -1072,10 +1055,9 @@ pub fn player_leaving(
         .get(&event.player)
         .is_some_and(|session| matches!(session.phase, Phase::Authenticated));
     if authenticated {
-        if let Err(error) = host
-            .messages()
-            .broadcast(Text::literal(format!("{} left the game", event.name)))
-        {
+        let line = theme::t("[-] ", theme::RED, true)
+            .append(theme::t(event.name, theme::WHITE, false));
+        if let Err(error) = host.messages().broadcast(line) {
             log::warn!("auth: leave broadcast failed: {error}");
         }
     }
@@ -1135,6 +1117,28 @@ pub fn server_tick(
             }
         }
     }
+    // Keep the current login step visible in the action bar (the client fades it).
+    let due_prompts: Vec<(u128, Text)> = {
+        let mut state = lock(auth);
+        let now = Instant::now();
+        state
+            .sessions
+            .iter_mut()
+            .filter_map(|(uuid, session)| {
+                if now.duration_since(session.last_bar) < Duration::from_secs(2) {
+                    return None;
+                }
+                let text = step_prompt(&session.phase)?;
+                session.last_bar = now;
+                Some((*uuid, text))
+            })
+            .collect()
+    };
+    for (uuid, text) in due_prompts {
+        if let Some(player) = host.player(uuid) {
+            actionbar(player, host, text);
+        }
+    }
     // Do not re-teleport pending players every tick: a server position packet
     // resets the client camera, which made the captcha map impossible to turn
     // toward. They are teleported once on join and kept invulnerable/locked in
@@ -1164,35 +1168,23 @@ fn is_captcha_phase(auth: &Mutex<AuthState>, uuid: u128) -> bool {
 
 fn announce_join(host: &mut dyn ServerHost, player: PlayerRef) {
     if let Some(name) = player.name(host) {
-        if let Err(error) = host
-            .messages()
-            .broadcast(Text::literal(format!("{name} joined the game")))
-        {
+        let line = theme::t("[+] ", theme::GREEN, true)
+            .append(theme::t(name, theme::WHITE, false));
+        if let Err(error) = host.messages().broadcast(line) {
             log::warn!("auth: join broadcast failed: {error}");
         }
     }
 }
 
-/// Hide join/leave lines until the player has passed captcha and login.
-pub fn broadcast_message(auth: &Mutex<AuthState>, event: &mut BroadcastMessageEvent<'_>) -> Flow {
+/// Replace the engine's English join/leave chat with the bundle's `[+]`/`[-]` lines.
+/// Those are broadcast only after a successful login, so pending players never leak out.
+pub fn broadcast_message(_auth: &Mutex<AuthState>, event: &mut BroadcastMessageEvent<'_>) -> Flow {
     let line = event.line.plain();
-    let name = line
-        .strip_suffix(" joined the game")
-        .or_else(|| line.strip_suffix(" left the game"));
-    let Some(name) = name else {
-        return Flow::Continue;
-    };
-    let name = name.rsplit("System chat: ").next().unwrap_or(name);
-    let hidden = lock(auth).sessions.values().any(|session| {
-        !matches!(session.phase, Phase::Authenticated)
-            && session.username.eq_ignore_ascii_case(name)
-    });
-    if hidden {
+    if line.ends_with(" joined the game") || line.ends_with(" left the game") {
         event.cancelled = true;
-        Flow::Cancel
-    } else {
-        Flow::Continue
+        return Flow::Cancel;
     }
+    Flow::Continue
 }
 
 pub fn server_chat(
@@ -1221,10 +1213,8 @@ pub fn server_chat(
             handle_captcha_input(auth, host, player, input);
         }
     } else {
-        let message =
-            "请先输入图片验证码并完成登录；注册使用 /reg <密码>，登录使用 /login <密码>。";
-        *event.message = Text::literal(message);
-        event.replies.push(Text::literal(message));
+        // Keep chat completely quiet: the action bar already carries the current step.
+        event.cancelled = true;
     }
     Flow::Cancel
 }
@@ -1274,8 +1264,51 @@ pub fn register_commands(event: &mut mod_api::RegisterCommandsEvent<'_>) {
     ]);
 }
 
+fn actionbar(player: PlayerRef, host: &mut dyn ServerHost, text: Text) {
+    match player.action_bar(host, text) {
+        Ok(true) => {}
+        Ok(false) => log::warn!(
+            "auth: player {} was offline while sending an action bar",
+            player.uuid()
+        ),
+        Err(error) => log::warn!(
+            "auth: could not send action bar to {}: {error}",
+            player.uuid()
+        ),
+    }
+}
+
 fn tell(player: PlayerRef, host: &mut dyn ServerHost, message: &str) {
-    send(player, host, message);
+    // Auth errors and prompts go to the action bar instead of flooding chat.
+    actionbar(player, host, style_line(message));
+}
+
+fn step_prompt(phase: &Phase) -> Option<Text> {
+    match phase {
+        Phase::CaptchaPending { next } => match next {
+            CaptchaNext::Login => Some(theme::t(
+                "步骤 1/2 · 已注册账户 · 输入 /c <字符> 或直接输入地图上的 2 位验证码",
+                theme::GOLD,
+                true,
+            )),
+            CaptchaNext::Register => Some(theme::t(
+                "步骤 1/2 · 新账户 · 输入 /c <字符> 或直接输入地图上的 2 位验证码",
+                theme::GOLD,
+                true,
+            )),
+        },
+        Phase::LoginPending => Some(theme::t(
+            "步骤 2/2 · 账户已注册，请输入密码：/login <密码>",
+            theme::CYAN,
+            true,
+        )),
+        Phase::RegisterPending => Some(theme::t(
+            "步骤 2/2 · 新账户，请设置密码：/reg <密码>",
+            theme::ORANGE,
+            true,
+        )),
+        Phase::Authenticated => None,
+    }
 }
 
 fn handle_login(
@@ -1307,7 +1340,7 @@ fn handle_login(
                 tell(
                     player,
                     host,
-                    "请先看地图并输入 2 位验证码（直接输入或 /c <字符>），然后再登录。",
+                    "⚠ 请先看地图并输入 2 位验证码（直接输入或 /c <字符>），然后再登录。",
                 );
                 return;
             }
@@ -1315,7 +1348,7 @@ fn handle_login(
                 tell(
                     player,
                     host,
-                    "该账号尚未注册，请使用 /reg <密码> 或 /r <密码>。",
+                    "⚠ 该账户尚未注册，请改用 /reg <密码> 或 /r <密码>。",
                 );
                 return;
             }
@@ -1366,7 +1399,7 @@ fn handle_login(
             tell(
                 player,
                 host,
-                &format!("🍓 密码不对，还可尝试 {remaining} 次"),
+                &format!("❌ 密码不对，还可尝试 {remaining} 次"),
             );
         }
         return;
@@ -1429,7 +1462,8 @@ fn handle_login(
     grant_flight(host, player, saved_abilities);
     crate::menu::give_clock(host, player);
     announce_join(host, player);
-    let mut msg = theme::t(format!("🍓 欢迎回来，{name}！登录成功"), theme::PINK, true);
+    let mut msg = theme::t("✅ 登录成功 · ", theme::GREEN, true)
+        .append(theme::t(format!("欢迎回来，{name}"), theme::PINK, true));
     msg = msg.append(Text::literal("\n")).append(theme::footer());
     send_styled(player, host, msg);
 }
@@ -1472,7 +1506,7 @@ fn handle_register(
                 tell(
                     player,
                     host,
-                    "请先看地图并输入 2 位验证码（直接输入或 /c <字符>），然后再注册。",
+                    "⚠ 请先看地图并输入 2 位验证码（直接输入或 /c <字符>），然后再注册。",
                 );
                 return;
             }
@@ -1480,7 +1514,7 @@ fn handle_register(
                 tell(
                     player,
                     host,
-                    "该账号已注册，请使用 /login <密码> 或 /l <密码>。",
+                    "⚠ 账户已注册，请输入密码：/login <密码> 或 /l <密码>。",
                 );
                 return;
             }
@@ -1495,7 +1529,7 @@ fn handle_register(
             .as_ref()
             .is_some_and(|accounts| accounts.accounts.contains_key(&key))
         {
-            tell(player, host, "该账号已存在，请使用 /login <密码>。");
+            tell(player, host, "⚠ 账户已注册，请输入密码：/login <密码>。");
             return;
         }
         if state
@@ -1526,7 +1560,7 @@ fn handle_register(
         return;
     };
     if next.accounts.contains_key(&key) {
-        tell(player, host, "该账号已存在，请使用 /login <密码>。");
+        tell(player, host, "⚠ 账户已注册，请输入密码：/login <密码>。");
         return;
     }
     if next.accounts.len() >= MAX_ACCOUNTS {
@@ -1585,10 +1619,11 @@ fn handle_register(
     grant_flight(host, player, saved_abilities);
     crate::menu::give_clock(host, player);
     announce_join(host, player);
-    let mut msg = theme::t("🍓 注册成功，欢迎加入甜蜜草莓生存！", theme::PINK, true);
+    let mut msg = theme::t("✅ 注册成功 · ", theme::GREEN, true)
+        .append(theme::t("欢迎加入花式生存！", theme::PINK, true));
     msg = msg.append(Text::literal("\n")).append(theme::t(
         "下次登录使用 /login <密码> 或 /l <密码>",
-        theme::WHITE,
+        theme::CYAN,
         false,
     ));
     msg = msg.append(Text::literal("\n")).append(theme::footer());
@@ -1660,17 +1695,17 @@ fn handle_captcha_input(
                 return;
             }
             drop(state);
-            send(
+            tell(
                 player,
                 host,
-                "🍓 验证码连续错误 5 次，已更换新地图，请重新查看并输入 /c <字符>",
+                "❌ 验证码连续错误 5 次，已更换新地图，请重新查看并输入 /c <字符>",
             );
         } else {
             drop(state);
-            send(
+            tell(
                 player,
                 host,
-                &format!("🍓 验证码不对，还可尝试 {remaining} 次"),
+                &format!("❌ 验证码不对，还可尝试 {remaining} 次"),
             );
         }
         return;
@@ -1687,15 +1722,19 @@ fn handle_captcha_input(
     session.captcha_failures = 0;
     drop(state);
     match next {
-        CaptchaNext::Register => send(
+        CaptchaNext::Register => actionbar(
             player,
             host,
-            "🍓 验证成功！请设置密码：/reg <密码> 或 /r <密码>",
+            theme::t("✅ 验证成功 · ", theme::GREEN, true)
+                .append(theme::t("新账户，请设置密码：", theme::ORANGE, true))
+                .append(theme::t("/reg <密码>", theme::GOLD, true)),
         ),
-        CaptchaNext::Login => send(
+        CaptchaNext::Login => actionbar(
             player,
             host,
-            "🍓 验证成功！请输入 /login <密码> 或 /l <密码> 登录",
+            theme::t("✅ 验证成功 · ", theme::GREEN, true)
+                .append(theme::t("账户已注册，请输入密码：", theme::CYAN, true))
+                .append(theme::t("/login <密码>", theme::GOLD, true)),
         ),
     }
 }
@@ -1889,6 +1928,23 @@ pub fn real_ip_of(auth: &Mutex<AuthState>, player: u128) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn login_step_prompts_distinguish_registered_and_new_accounts() {
+        let login = step_prompt(&Phase::LoginPending).expect("login prompt").plain();
+        assert!(login.contains("账户已注册"), "{login}");
+        assert!(login.contains("/login"), "{login}");
+        let register = step_prompt(&Phase::RegisterPending).expect("register prompt").plain();
+        assert!(register.contains("新账户"), "{register}");
+        assert!(register.contains("/reg"), "{register}");
+        let captcha_login = step_prompt(&Phase::CaptchaPending {
+            next: CaptchaNext::Login,
+        })
+        .expect("captcha prompt")
+        .plain();
+        assert!(captcha_login.contains("已注册账户"), "{captcha_login}");
+        assert!(captcha_login.contains("/c"), "{captcha_login}");
+    }
 
     #[test]
     fn captcha_uses_two_unambiguous_characters() {

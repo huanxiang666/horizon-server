@@ -696,7 +696,7 @@ fn handle_spawn(host: &mut dyn ServerHost, player: PlayerRef) {
     if teleport_world_spawn(host, player) {
         let _ = player.tell(
             host,
-            theme::t("🍓 已回到甜蜜草莓主城。", theme::GREEN, true),
+            theme::t("🍓 已回到花式生存主城。", theme::GREEN, true),
         );
     } else {
         let _ = player.tell(

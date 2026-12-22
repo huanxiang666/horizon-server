@@ -1,11 +1,11 @@
-//! Right-side scoreboard: server name, latency, memory, TPS and coins.
+//! Right-side scoreboard: a title-only sidebar; tab list carries name, latency, coins and TPS.
 
 use crate::economy::EconomyState;
 use crate::theme;
 use mod_api::text::TextStyle;
 use mod_api::{
     ConfigFileError, ConfigPath, ServerHost, ServerTickEvent, ServerTickPhase, Sidebar,
-    SidebarLine, Text,
+    Text,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Mutex;
@@ -164,7 +164,7 @@ pub fn tick(
         let latency = player.latency(host).unwrap_or(0).max(0);
         let coins = crate::economy::balance_of(economy_state, host, &player_name).unwrap_or(0);
         let header = theme::t(
-            format!("🍓 甜蜜草莓生存 · TPS {tps:.1} · 在线 {online}"),
+            format!("🍓 花式生存 · TPS {tps:.1} · 在线 {online}"),
             theme::PINK,
             true,
         );
@@ -191,37 +191,8 @@ pub fn tick(
                 player.uuid()
             );
         }
-        let lines = vec![
-            SidebarLine::new(
-                theme::t(format!("👤 {player_name}"), theme::WHITE, false),
-                None,
-            ),
-            SidebarLine::new(
-                theme::t(format!("💰 金币：{coins}"), theme::GOLD, false),
-                None,
-            ),
-            SidebarLine::new(
-                theme::t(format!("📶 延迟：{latency} ms"), theme::GREEN, false),
-                None,
-            ),
-            SidebarLine::new(
-                theme::t(format!("⚡ TPS：{tps:.1}"), theme::GREEN, false),
-                None,
-            ),
-            SidebarLine::new(
-                theme::t(
-                    format!("🌐 服务器：{}", theme::SERVER_IP),
-                    theme::PINK,
-                    false,
-                ),
-                None,
-            ),
-            SidebarLine::new(
-                theme::t(format!("💬 QQ群：{}", theme::QQ_GROUP), theme::LIGHT, false),
-                None,
-            ),
-        ];
-        let sidebar = Sidebar::new(theme::t("🍓 甜蜜草莓生存", theme::PINK, true), lines);
+        // Sidebar shows only the server title; the live stats stay in the tab list.
+        let sidebar = Sidebar::new(theme::t("花式生存", theme::PINK, true), Vec::new());
         if let Err(error) = player.set_sidebar(host, Some(sidebar)) {
             log::warn!("scoreboard: could not update {}: {error}", player.uuid());
         }

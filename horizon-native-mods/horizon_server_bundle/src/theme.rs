@@ -10,6 +10,8 @@ pub(crate) const RED: &str = "#FF3B5C";
 pub(crate) const LIGHT: &str = "#FFE6EE";
 pub(crate) const GREEN: &str = "#8CFF9E";
 pub(crate) const GOLD: &str = "#FFD166";
+pub(crate) const CYAN: &str = "#5FE1FF";
+pub(crate) const ORANGE: &str = "#FF9F43";
 pub(crate) const WHITE: &str = "#FFFFFF";
 pub(crate) const GRAY: &str = "#C9C9D9";
 
@@ -36,9 +38,8 @@ pub(crate) fn send(player: PlayerRef, host: &mut dyn ServerHost, text: Text) {
 }
 
 pub(crate) fn footer() -> Text {
-    t(
-        format!("🌐 服务器地址：{}   💬 QQ群：{}", SERVER_IP, QQ_GROUP),
-        GREEN,
-        false,
-    )
+    t("🌐 服务器地址：", WHITE, false)
+        .append(t(SERVER_IP, CYAN, true))
+        .append(t("   💬 QQ群：", WHITE, false))
+        .append(t(QQ_GROUP, GOLD, true))
 }

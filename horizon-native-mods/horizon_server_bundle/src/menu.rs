@@ -113,7 +113,7 @@ fn open_menu(
         "minecraft:compass",
         "主城",
         theme::PINK,
-        &["回到世界出生点", "甜蜜草莓主城"],
+        &["回到世界出生点", "花式生存主城"],
     );
     items[11] = item(
         host,
@@ -281,12 +281,12 @@ fn open_menu(
     items[40] = item(
         host,
         "minecraft:sweet_berries",
-        "🍓 甜蜜草莓生存",
+        "🍓 花式生存",
         theme::PINK,
         &[ip_line.as_str(), qq_line.as_str(), "点击查看服务器信息"],
     );
     items[49] = item(host, "minecraft:barrier", "关闭", theme::RED, &["关闭菜单"]);
-    let title = theme::t("🍓 甜蜜草莓 · 主菜单", theme::PINK, true);
+    let title = theme::t("🍓 花式生存 · 主菜单", theme::PINK, true);
     match host.open_menu(player.uuid(), 6, title, items, MenuReplace::CloseFirst) {
         Ok(Some(window)) => {
             lock(state).windows.insert(player.uuid(), window);
@@ -441,7 +441,7 @@ fn click(
         33 => crate::claims::menu_claim_renew(claims_state, host, player),
         34 => crate::claims::menu_claim_info(claims_state, host, player),
         40 => {
-            let mut msg = theme::t("🍓 甜蜜草莓生存", theme::PINK, true);
+            let mut msg = theme::t("🍓 花式生存", theme::PINK, true);
             msg = msg
                 .append(Text::literal("\n"))
                 .append(theme::footer())

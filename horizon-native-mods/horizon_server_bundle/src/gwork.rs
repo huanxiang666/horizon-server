@@ -4,6 +4,7 @@
 
 use crate::economy::{self, EconomyState};
 use crate::menu;
+use crate::gwork_names;
 use crate::theme;
 use mod_api::{
     Command, ConfigFileError, ConfigPath, Flow, Identifier, ItemStack, MenuClickedEvent,
@@ -269,7 +270,7 @@ fn start_round(state: &mut GworkState, host: &mut dyn ServerHost) {
     }
     if reward_count > 0 {
         let mut msg = theme::t(
-            format!("🍓 甜蜜草莓 · GWork 第 {round} 轮开启 🍓"),
+            format!("🍓 花式生存 · GWork 第 {round} 轮开启 🍓"),
             theme::PINK,
             true,
         );
@@ -404,8 +405,9 @@ fn lottery(
         return;
     }
     drop(state);
+    let item_name = gwork_names::name(&item);
     let mut msg = theme::t(
-        format!("🍓 {} 在 {} 抽中了 {} ×{}！", name, pool.label, item, count),
+        format!("🍓 {name} 在 {} 抽中了 {item_name} ×{count}！", pool.label),
         theme::PINK,
         true,
     );
@@ -433,7 +435,7 @@ fn status(state: &Mutex<GworkState>, host: &mut dyn ServerHost, player: PlayerRe
     let rewards = file
         .rewards
         .iter()
-        .map(|reward| format!("{}×{}", reward.item, reward.count))
+        .map(|reward| format!("{}×{}", gwork_names::name(&reward.item), reward.count))
         .collect::<Vec<_>>()
         .join("、");
     let line = format!(
@@ -490,7 +492,7 @@ pub fn open_menu(state: &Mutex<GworkState>, host: &mut dyn ServerHost, player: P
         &["查看本轮剩余时间与奖励", "/gwork status"],
     );
     items[22] = menu::item(host, "minecraft:barrier", "关闭", theme::RED, &["关闭菜单"]);
-    let title = theme::t("🍓 GWork 奖池 · 甜蜜草莓", theme::PINK, true);
+    let title = theme::t("🍓 GWork 奖池 · 花式生存", theme::PINK, true);
     match host.open_menu(player.uuid(), 6, title, items, MenuReplace::CloseFirst) {
         Ok(Some(window)) => {
             lock(state).menus.insert(player.uuid(), MenuMark { window });
