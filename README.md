@@ -5,7 +5,7 @@
 
 > 实现分支：`strawberry-auth`。
 
-![花式生存服务器图标](assets/server-icon.png)
+![花式生存服务器图标](docs/media/server-icon.png)
 
 当前公开服：`mcbbb.top`（Java `25565`，面板 `https://mcbbb.top:8006`）  
 服务器地址：`g8.work` · QQ群：`661473263`
