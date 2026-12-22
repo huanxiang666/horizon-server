@@ -161,7 +161,7 @@ pub fn tick(
         let Some(player_name) = player.name(host) else {
             continue;
         };
-        let latency = host.player_latency(player).unwrap_or(0).max(0);
+        let latency = player.latency(host).unwrap_or(0).max(0);
         let coins = crate::economy::balance_of(economy_state, host, &player_name).unwrap_or(0);
         let header = theme::t(
             format!("🍓 甜蜜草莓生存 · TPS {tps:.1} · 在线 {online}"),

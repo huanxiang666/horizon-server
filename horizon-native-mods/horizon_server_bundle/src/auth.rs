@@ -122,7 +122,7 @@ struct SavedLocation {
     rotation: Option<[f32; 2]>,
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct IpGuard {
     failures: Vec<Instant>,
     registrations: Vec<Instant>,
