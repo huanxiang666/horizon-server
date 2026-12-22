@@ -1298,7 +1298,7 @@ fn step_prompt(phase: &Phase) -> Option<Text> {
             )),
         },
         Phase::LoginPending => Some(theme::t(
-            "步骤 2/2 · 账户已注册，请输入密码：/login <密码>",
+            "步骤 2/2 · 账户已注册 · /login <密码> · 想换名请更换游戏名",
             theme::CYAN,
             true,
         )),
@@ -1514,7 +1514,7 @@ fn handle_register(
                 tell(
                     player,
                     host,
-                    "⚠ 账户已注册，请输入密码：/login <密码> 或 /l <密码>。",
+                    "⚠ 账户已注册，请输入密码：/login <密码> 或 /l <密码>；也可更换游戏名重新注册。",
                 );
                 return;
             }
@@ -1529,7 +1529,7 @@ fn handle_register(
             .as_ref()
             .is_some_and(|accounts| accounts.accounts.contains_key(&key))
         {
-            tell(player, host, "⚠ 账户已注册，请输入密码：/login <密码>。");
+            tell(player, host, "⚠ 账户已注册，请输入密码：/login <密码>；也可更换游戏名重新注册。");
             return;
         }
         if state
@@ -1560,7 +1560,7 @@ fn handle_register(
         return;
     };
     if next.accounts.contains_key(&key) {
-        tell(player, host, "⚠ 账户已注册，请输入密码：/login <密码>。");
+        tell(player, host, "⚠ 账户已注册，请输入密码：/login <密码>；也可更换游戏名重新注册。");
         return;
     }
     if next.accounts.len() >= MAX_ACCOUNTS {
@@ -1934,6 +1934,7 @@ mod tests {
         let login = step_prompt(&Phase::LoginPending).expect("login prompt").plain();
         assert!(login.contains("账户已注册"), "{login}");
         assert!(login.contains("/login"), "{login}");
+        assert!(login.contains("换名"), "{login}");
         let register = step_prompt(&Phase::RegisterPending).expect("register prompt").plain();
         assert!(register.contains("新账户"), "{register}");
         assert!(register.contains("/reg"), "{register}");

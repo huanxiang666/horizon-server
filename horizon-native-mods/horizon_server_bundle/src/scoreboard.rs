@@ -168,11 +168,7 @@ pub fn tick(
             theme::PINK,
             true,
         );
-        let footer = theme::t(
-            format!("🌐 {}   💬 QQ群 {}", theme::SERVER_IP, theme::QQ_GROUP),
-            theme::GREEN,
-            false,
-        );
+        let footer = theme::footer();
         if let Err(error) = player.tab_list(host, &header, &footer) {
             log::warn!(
                 "scoreboard: could not set tab list for {}: {error}",
