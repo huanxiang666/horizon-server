@@ -31,26 +31,35 @@ struct Zone {
     pvp: bool,
 }
 
-/// Aetheria's built area (blocks -800..671 x, -64..111 y, -896..527 z) with a
-/// small margin; the Medieval Port City moved to 1232..2148 / 32..1012 and the
-/// palace at 1795..2095 / 1649..1949 are protected the same way.
+/// Aetheria is shifted to blocks 1344..3103 x, 992..2703 z (spawn
+/// 1942,9,1852); the Medieval Port City sits west at 192..1263 / 1536..2319.
+/// The old city around the origin and the old palace stay protected as well.
 const ZONES: &[Zone] = &[
     Zone {
-        min_x: -832,
-        max_x: 704,
+        min_x: 1328,
+        max_x: 3119,
         min_y: -63,
         max_y: 319,
-        min_z: -928,
-        max_z: 559,
+        min_z: 976,
+        max_z: 2719,
         pvp: true,
     },
     Zone {
-        min_x: 1200,
-        max_x: 2160,
-        min_y: -10,
-        max_y: 200,
-        min_z: 0,
-        max_z: 1024,
+        min_x: 160,
+        max_x: 1296,
+        min_y: -63,
+        max_y: 319,
+        min_z: 1504,
+        max_z: 2352,
+        pvp: true,
+    },
+    Zone {
+        min_x: -355,
+        max_x: 245,
+        min_y: -63,
+        max_y: 319,
+        min_z: -501,
+        max_z: 99,
         pvp: true,
     },
     Zone {
@@ -113,20 +122,22 @@ mod tests {
 
     #[test]
     fn new_city_and_palace_are_protected() {
-        assert!(in_protected(-346, 8, -174));
-        assert!(in_protected(-800, 100, -896));
-        assert!(in_protected(671, 0, 527));
+        assert!(in_protected(1942, 9, 1852));
+        assert!(in_protected(1344, 100, 992));
+        assert!(in_protected(3103, 0, 2703));
+        assert!(in_protected(192, 100, 1536));
+        assert!(in_protected(1263, 100, 2319));
         assert!(in_protected(1945, 80, 1850));
-        assert!(!in_protected(705, 80, 0));
-        assert!(!in_protected(-833, 80, 0));
+        assert!(!in_protected(3120, 80, 1852));
+        assert!(!in_protected(159, 80, 1852));
         assert!(!in_protected(0, 320, 0));
     }
 
     #[test]
     fn spawn_zone_is_no_pvp() {
-        assert!(zone_at(-346, 8, -174).is_some_and(|zone| zone.pvp));
+        assert!(zone_at(1942, 9, 1852).is_some_and(|zone| zone.pvp));
         assert!(zone_at(1945, 80, 1850).is_some_and(|zone| zone.pvp));
-        assert!(zone_at(1500, 40, 300).is_some_and(|zone| zone.pvp));
+        assert!(zone_at(676, 70, 2010).is_some_and(|zone| zone.pvp));
         assert!(zone_at(9000, 80, 9000).is_none());
     }
 }
