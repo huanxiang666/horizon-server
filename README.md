@@ -1,121 +1,268 @@
-# Horizon 双平台服务器
+# 花式生存 · Horizon 服务端插件
 
-面向 Minecraft Java Edition 26.3 的 Rust 服务端发行与原生模组扩展。  
-本项目在上游 Horizon 源码基础上，补齐了 **Java 跨版本、基岩版接入、本地账号认证、Floodgate 可信身份、TPA/Home 基础命令**，并提供低配服务器默认档与离线部署资料。
+面向 Minecraft Java Edition 26.3（协议 777）的 Rust 服务端原生插件，运行在 [Horizon](https://github.com/horizon-rust/horizon) 之上。  
+本仓库在 Horizon 源码基础上加入「花式生存」玩法层：本地账号认证、菜单、经济、VIP、领地、箱子商店、GWork、主城保护、计分板与控制面板。
 
-## 我们的特点
+> 实现分支：`strawberry-auth`。
 
-| 方向 | 内容 |
+![花式生存服务器图标](assets/server-icon.png)
+
+当前公开服：`mcbbb.top`（Java `25565`，面板 `https://mcbbb.top:8006`）  
+服务器地址：`g8.work` · QQ群：`661473263`
+
+> 视觉主题是「甜蜜草莓」；品牌名是「花式生存」。草莓只作为配色、图标和装饰，不替代品牌。
+
+## 当前 MOTD
+
+```text
+花式生存 · 甜蜜草莓生存服
+Java 跨版本生存 | 服务器 g8.work | QQ群 661473263
+```
+
+## 功能总览
+
+| 模块 | 能力 |
 | --- | --- |
-| 原生 Rust 服务端 | 基于 Horizon 引擎，Minecraft Java 26.3（协议 777），默认低内存配置 |
-| 统一 Java 跨版本入口 | ViaProxy 监听 `25565`，支持 Java 1.7.2～26.4；Horizon 后端只监听内部 `127.0.0.1:25566` |
-| 基岩版接入 | Geyser 2.12.2-b1338 使用 NetherNet，监听 `19132`（TCP/UDP），后端连接同一 Horizon 世界 |
-| Java 本地认证 | `/reg`/`/r`、`/login`/`/l`、`/captcha`，60 秒登录时限；验证码先于密码，支持直接在聊天栏输入 |
-| 安全密码存储 | Argon2id 哈希，每账户独立随机盐；账号数据原子写入世界数据目录 |
-| 地图验证码 | 2 位字母/数字、干扰线+噪点；连续错误 5 次换图；同一真实 IP 每个自然日只需一次，换 IP 重新验证 |
-| Floodgate 免验证 | 验证 Geyser 的 AES-128-GCM 加密身份段；只有 GCM 校验通过且用户名、来源地址匹配的 Bedrock 会话才免本地密码/验证码，失败关闭 |
-| 未认证保护 | 未登录先传回出生点、锁定无敌、暂存背包与飞行能力；登录成功后恢复并默认获得飞行权限 |
-| 基础玩法命令 | `/tpa`、`/tpahere`、`/tpaccept`、`/tpdeny`、`/sethome`、`/home`、`/delhome`、`/homes`、`/spawn`、`/setspawn`、`/heal`、`/feed`、`/fly`、`/gm` |
-| 经济与计分板 | `/money`、`/pay`、`/baltop`、管理员 `/eco`；右侧计分板显示服务器名、延迟 ms、内存、TPS、金币；`/servername` 可改名称 |
-| 低配默认档 | 10 人、视距 6、模拟距离 4、`low_memory=true`，两个 Java 网关各 384 MB 堆上限 |
-| 离线/可复现发行 | 提供便携 JDK、游戏资源、网关 JAR、离线部署脚本与端口/配置说明；GitHub Actions 构建 Windows/Linux 服务端包 |
-| 新手友好文档 | 中文开服说明、端口表、代理架构、认证命令和离线部署步骤 |
+| 账号与登录 | `/reg`、`/login`、`/captcha`、`/cp`；地图验证码；IP 自动登录；异地登录保护；失败封禁与注册限额 |
+| 登录体验 | actionbar 分步提示；验证码金色、登录青色、注册橙色、错误红色、成功绿色；聊天栏不再刷屏 |
+| 玩家加入/退出 | 统一显示 `[+] 名字` 与 `[-] 名字`，由插件接管，英文原版提示不再刷出 |
+| 菜单与界面 | `/menu`、`/helps`；草莓风格 54 格菜单；登录后发放菜单钟表；23 个不同图标入口 |
+| 基础玩法 | `/tpa`、`/tpahere`、`/tpaccept`、`/tpdeny`、家、`/spawn`、`/back`、`/rtp`、`/heal`、`/feed`、`/fly`、`/gm` |
+| 经济 | 初始金币 1000；`/money`、`/bal`、`/pay`、`/baltop`、`/eco` |
+| VIP | `/color`、`/prefix`、`/vtitle`；OP 可 `/vip <玩家> <天数>` 与 `/vip remove` |
+| 领地 | 50×50、30 天；`/claim`、同伙、回领地、信息、删除；破坏/放置/爆炸保护 |
+| 箱子商店 | 领地内箱子/木桶商店；`/shop`、`/qs`；右键箱子购买；库存就是箱子内容 |
+| GWork | 180 秒一轮；四档奖池 100 / 1000 / 5000 / 10000 金币；免费领取与付费抽奖；奖池物品中文名 |
+| 主城保护 | Aetheria 主城、Port City 卫星城、旧主城、皇宫；禁止破坏/放置/流体/爆炸与玩家 PvP |
+| 计分板 | 侧栏只留标题「花式生存」；Tab 显示延迟、金币、TPS、在线人数、IP 与 QQ 群 |
+| 控制面板 | HTTPS `8006`、自签证书、文件/编辑/上传/下载/重命名/备份、多标签终端、内存/CPU 限制、崩溃自动重启 |
+
+## 指令速查
+
+### 账号与登录
+
+| 指令 | 说明 |
+| --- | --- |
+| `/register <密码> [确认密码]` | 注册；别名 `/reg`、`/r`。密码 8～64 个字符 |
+| `/login <密码>` | 登录；别名 `/l` |
+| `/captcha <2位字符>` | 输入地图验证码；别名 `/c`。验证码阶段也可直接在聊天栏输入 2 位字符 |
+| `/cp <旧密码> <新密码>` | 修改密码；别名 `/changepassword`。新密码至少 8 位 |
+| `/menu`、`/helps` | 打开花式生存主菜单；需要先登录 |
+
+登录流程：
+
+1. 新账号先看第 9 格地图，输入 2 位验证码；
+2. 验证码通过后，按 actionbar 提示使用 `/reg <密码>` 或 `/login <密码>`；
+3. 同一账号在同一真实 IP 再次进入时自动登录；换 IP 后重新走验证码与密码，验证完成后回到原来的位置；
+4. 登录前会暂存背包、位置与飞行能力，登录成功后恢复；未登录期间传送回出生点、锁定无敌，聊天与命令受到限制。
+
+账号安全：
+
+- 密码使用 Argon2id 哈希，每账户独立随机盐；账号数据原子写入世界数据目录。
+- 同一 IP 5 分钟内累计 8 次验证码/密码失败，封禁 10 分钟；同一会话密码连续错误 5 次断开。
+- 同一 IP 每小时最多注册 3 个账号；全服每小时最多注册 30 个；账号总数上限 5000。
+- 验证码连续错误 5 次自动更换新地图。
+- 验证码地图为 2 位字母/数字，带干扰线和噪点；同一真实 IP 每个自然日只需通过一次验证码。
+- 可选支持 Floodgate 信任身份（需额外部署 Geyser）；当前公开部署未启用基岩入口。
+
+### 基础玩法
+
+| 指令 | 说明 |
+| --- | --- |
+| `/tpa <玩家>` | 请求传送到玩家 |
+| `/tpahere <玩家>` | 请求玩家传送到你这里 |
+| `/tpaccept [玩家]` | 接受传送请求 |
+| `/tpdeny [玩家]` | 拒绝传送请求 |
+| `/sethome [名称]` | 设置家；默认名称 `home`，最多 7 个 |
+| `/home [名称]` | 传送回家 |
+| `/delhome [名称]` | 删除家 |
+| `/homes` | 列出自己的家 |
+| `/spawn` | 回到世界出生点 |
+| `/back` | 返回上次死亡地点；没有记录时不可用 |
+| `/rtp` | 随机传送到 ±3000 格，冷却 60 秒 |
+| `/heal` | 恢复生命值 |
+| `/feed` | 恢复饱食度 |
+| `/fly` | 切换飞行 |
+| `/gm <模式>` | 切换游戏模式（survival / creative / adventure / spectator）；OP（权限 2+） |
+| `/setspawn` | 设置世界出生点；OP（权限 2+） |
+| `/ip [玩家]` | 查看真实 IP；查看他人需要 OP（权限 2+） |
+
+家名称只能包含小写字母、数字、下划线和连字符，长度 1～16；传送请求 60 秒内有效。
+
+### 经济
+
+| 指令 | 说明 |
+| --- | --- |
+| `/money`、`/bal` | 查看自己的金币 |
+| `/pay <玩家> <金额>` | 转账给在线玩家 |
+| `/baltop` | 金币排行榜 |
+| `/eco set <玩家> <金额>` | 设置余额；OP |
+| `/eco add <玩家> <金额>` | 增加余额；OP |
+| `/eco take <玩家> <金额>` | 扣除余额；OP |
+| `/eco start <金额>` | 设置新玩家初始金币；OP |
+| `/servername <名称>` | 修改侧栏计分板服务器名称；OP |
+
+新玩家初始金币 1000；单笔金额上限 1,000,000,000,000。
+
+### VIP 与聊天外观
+
+| 指令 | 说明 |
+| --- | --- |
+| `/color <颜色>` | 设置聊天字体颜色；别名 `/prefix`；仅 VIP |
+| `/vtitle <头衔>` | 设置头衔，1～5 个字；仅 VIP |
+| `/vtitle on` / `/vtitle off` | 启用/关闭头衔；仅 VIP |
+| `/vip <玩家> <天数>` | 授予 VIP；OP |
+| `/vip remove <玩家>` | 移除 VIP；OP |
+
+颜色支持 10 个预设：`#FFB3BA`、`#FFDFBA`、`#BAFFC9`、`#BAE1FF`、`#FF6B8A`、`#FFD166`、`#C792EA`、`#7FDBFF`、`#FF8E72`、`#FFFFFF`，也支持 `#RRGGBB`。VIP 聊天文字按设置颜色显示，启用头衔时聊天与 Tab 列表显示 `[头衔] 名字`；没有头衔时默认显示 `[VIP]`。
+
+### 领地
+
+| 指令 | 说明 |
+| --- | --- |
+| `/claim` | 在脚下创建 50×50 领地；已有有效领地时改为续期 30 天 |
+| `/claim add <玩家>` | 添加同伙 |
+| `/claim remove <玩家>` | 移除同伙 |
+| `/claim home` | 回到自己的领地中心；别名 `/claim tp` |
+| `/claim info` | 查看领地编号、范围、到期时间和同伙 |
+| `/claim delete` | 删除自己的领地；别名 `/claim del` |
+
+- 只能在 `|X| ≥ 10000` 或 `|Z| ≥ 10000` 的远郊圈地。
+- 每位玩家同时只能有一个有效领地；领地之间不能重叠。
+- 领地有效期 30 天，到期前再次 `/claim` 可续期。
+- 领地和同伙可以破坏/放置方块；其他玩家不能；OP（权限 2+）可绕过。
+- 爆炸不会破坏领地；进入他人领地时 actionbar 会提示“进入某某的领地，请勿破坏”。
+- 每位玩家的领地最多创建 8 个箱子商店。
+
+### 箱子商店
+
+| 指令 | 说明 |
+| --- | --- |
+| `/shop create <每件价格>` | 看着自己领地内的箱子/木桶创建商店；别名 `/qs` |
+| `/shop list` | 列出自己的商店编号、物品与价格 |
+| `/shop remove <编号>` | 删除自己的商店；别名 `/shop delete` |
+
+商店会在箱子上方生成牌子和悬浮物品；买家右键箱子即可购买 1 件。库存直接取箱子内物品，不会复制物品；金币从买家转给店主。店主不能购买自己的商店；箱子售罄时会提示“商店已售罄”。
+
+### GWork
+
+| 指令 | 说明 |
+| --- | --- |
+| `/gwork`、`/gwork status` | 查看本轮剩余时间、金币奖励和奖励列表 |
+| `/gwork claim` | 领取本轮免费奖励（每个账号每轮一次） |
+| `/gwork menu` | 打开 GWork 奖池菜单 |
+| `/gwork 100` / `1000` / `5000` / `10000` | 花费对应金币抽奖一次 |
+
+- 每轮 180 秒；免费奖励从当前在线人数满足条件的奖池中抽取，金币奖励 5～100。
+- 四档奖池：青铜 100（1 人）、白银 1000（5 人）、黄金 5000（10 人）、钻石 10000（20 人）。
+- 付费抽奖从对应奖池按权重抽取物品；奖池物品、抽奖播报与奖池列表都显示中文名。
+- 抽奖、领取与菜单状态保存在 `gwork.json`，重启不会额外生成领取次数。
+
+### 菜单
+
+- `/menu` 或 `/helps` 打开主菜单；登录后自动发放“花式生存菜单”钟表。
+- 手持钟表右键方块也可打开菜单。
+- 菜单包含：主城、我的家、金币、箱子商店、GWork、RTP、`/back`、修改密码、VIP 颜色/头衔、普通玩家指令、会员指令、菜单钟表、在线玩家、飞行、领地、邀请/移除同伙、领地续期、领地信息等入口。
+- 菜单使用 23 个不同图标，不再是重复图标；主菜单标题为“花式生存 · 主菜单”。
+
+## 界面与主题
+
+- 品牌名统一为「花式生存」；「甜蜜草莓」只用于风格描述。
+- 草莓配色：`#FF6FA5` 主粉、`#FFE6EE` 浅粉、`#FFD166` 金、`#5FE1FF` 青、`#FF9F43` 橙、`#8CFF9E` 绿、`#FF3B5C` 红。
+- 侧栏计分板只保留标题「花式生存」，不再显示条目。
+- Tab 列表：玩家名后显示延迟 `ms` 与金币；顶部显示 TPS 与在线人数；底部显示服务器地址与 QQ 群。
+- 加入/退出统一为 `[+] 名字` / `[-] 名字`，由插件取消原版英文行后重新广播。
+- 登录/注册步骤全部走 actionbar：验证码金色、登录青色、注册橙色、警告橙色、错误红色、成功绿色。
+- GWork 抽奖播报与奖池列表使用中文物品名；189 个奖池物品已建立中文映射。
+- 主城、Port City、旧主城与皇宫保护区会在 actionbar 显示「花式生存 · 保护区」。
+
+## 主城与保护区
+
+当前主城使用 Aetheria 城市地图，西侧加入 Medieval Port City 卫星城；出生点位于 Aetheria 地表。
+
+| 区域 | 方块范围（X / Z） | Y 范围 | 说明 |
+| --- | --- | --- | --- |
+| Aetheria 主城 | `1328..3119` / `976..2719` | `-63..319` | 主城；出生点 `1942,9,1852` |
+| Port City 卫星城 | `160..1296` / `1504..2352` | `-63..319` | 主城西侧，受同样保护 |
+| 旧主城 | `-355..245` / `-501..99` | `-63..319` | 原主城区域保留保护 |
+| 皇宫 | `1780..2110` / `1634..1964` | `70..160` | 旧皇宫区域保留保护 |
+
+- 保护区内禁止非 OP 玩家破坏方块、放置方块、倒岩浆/水、引爆炸药。
+- 保护区内禁止玩家之间 PvP 伤害；怪物与环境伤害保持正常。
+- 方块/流体/爆炸保护只作用于主世界（Overworld）；PvP 伤害按保护区坐标判定。
+- OP（权限等级 2+）可绕过保护。
+
+地图来源：[Aetheria City](https://www.9minecraft.net/aetheria-city-map/)、[Medieval Port City](https://www.9minecraft.net/medieval-port-city-map/)。两张地图来源页没有官方“获奖”标记，本项目按社区展示级大型地图选用。
 
 ## 架构与端口
 
 ```text
-Java 26.3 / 1.7.2～26.4 客户端
+Java 1.7.2～26.4 客户端
         │ 25565/TCP
         ▼
-   ViaProxy 3.5.0 ──► 127.0.0.1:25566 Horizon 引擎（Minecraft 26.3）
-        ▲                         ▲
-        │                         │
-Bedrock 26.40～26.70 ──► Geyser 2.12.2 :19132（TCP/UDP）
+   ViaProxy 3.5.0（前端 MOTD/图标、Java 跨版本、PROXY protocol）
+        │ 127.0.0.1:25566/TCP（HAProxy PROXY protocol）
+        ▼
+   Horizon 26.3 引擎 + horizon_server_bundle
         │
-        └── Floodgate 身份段写入握手主机名，由 horizon_server_bundle 校验
+        └── world/horizon-mod-data/horizon_server_bundle/*.json
 ```
 
-- **对外 Java 入口**：`25565/TCP`（ViaProxy）
-- **Horizon 后端**：`127.0.0.1:25566`，只供本机网关连接
-- **基岩入口**：`19132/TCP+UDP`（Geyser NetherNet）
-- 世界、账号和家数据统一保存在运行目录；账号文件位于 `world/horizon-mod-data/horizon_server_bundle/accounts.json`
+| 端口 | 用途 |
+| --- | --- |
+| `25565/TCP` | 对外 Java 入口（ViaProxy） |
+| `127.0.0.1:25566` | Horizon 引擎内部入口，只供本机代理连接 |
+| `8006/TCP` | HTTPS 控制面板（自签证书） |
+| `19132/TCP` | 服务器 SSH 管理端口；不是基岩版游戏入口 |
 
-## 认证与命令
+当前公开部署没有启用 Geyser；基岩版/Floodgate 身份校验代码仍保留，需自行部署 Geyser 并配置共享密钥后才会生效。ViaProxy 与 Horizon 之间开启 `horizon-proxy-protocol=true`，真实 IP 由代理的 PROXY protocol 头传入。
 
-首次进入 Java 服务器后，在 60 秒内完成：
+## 数据文件
 
-```text
-# 先查看 2 位地图验证码，直接在聊天栏输入（也可 /captcha <字符>）
-/reg <密码> 或 /r <密码>    # 可再带一次确认密码
+世界数据目录：`world/horizon-mod-data/horizon_server_bundle/`
+
+| 文件 | 内容 |
+| --- | --- |
+| `accounts.json` | 账号、Argon2id 哈希、验证码 IP 记录、自动登录 IP |
+| `homes.json` | 各玩家的家 |
+| `claims.json` | 领地、同伙、到期时间 |
+| `shops.json` | 箱子商店 |
+| `economy.json` | 金币余额与初始金币 |
+| `vip.json` | VIP 到期时间、聊天颜色、头衔 |
+| `gwork.json` | GWork 轮次、奖池奖励、领取记录 |
+| `scoreboard.json` | `/servername` 保存的服务器名称（可选） |
+
+所有数据写入均由插件通过世界数据文件接口原子完成；重启后从世界数据恢复。
+
+## 控制面板
+
+- 地址：`https://mcbbb.top:8006`（自签 HTTPS 证书）。
+- 首次登录强制修改初始管理员密码；管理员账号在部署时创建。
+- 功能：文件浏览与编辑、上传/下载、重命名、备份、配置编辑、内存/CPU 限制、崩溃自动重启、多标签终端、自定义 HTTPS 证书上传。
+- 面板只监听配置的端口；公网访问时请在防火墙中只放行需要的来源。
+
+## 构建与发布
+
+插件源码位于 `horizon-native-mods/horizon_server_bundle/`，入口为 `src/lib.rs`，模块清单见 `horizon-mod.toml`。
+
+本仓库的 GitHub Actions 工作流 `.github/workflows/build-server.yml` 会构建 Windows/Linux 服务端产物；Linux 产物包含 `horizon-client`（部署时重命名为 `horizon-engine`）、`horizon-server`、`horizon-panel`、`horizon-ctl` 等。
+
+本地检查：
+
+```sh
+cargo check --release --no-default-features -p horizon-server-bundle
+cargo test --release --locked -p horizon-server-bundle --lib --no-default-features
 ```
 
-已注册玩家重新进入：
+部署时：
 
-```text
-# 同一真实 IP 当天已通过验证码时跳过地图
-/login <密码> 或 /l <密码>
-```
-
-同一真实 IP 每个自然日只需一次验证码，换 IP 后重新验证。注册成功消息会回显本次密码，并提示下次使用 `/login` 或 `/l`。密码长度 8～64 个字符。基岩玩家通过 Floodgate 身份校验后自动认证并默认飞行。
-
-基础命令：
-
-```text
-/tpa <玩家>                 请求传送到玩家
-/tpahere <玩家>             请求玩家传送到你这里
-/tpaccept [玩家]            接受传送请求
-/tpdeny [玩家]              拒绝传送请求
-/sethome [名称]             设置家（默认 home，最多 7 个）
-/home [名称]                传送回家
-/delhome [名称]             删除家
-/homes                      列出家
-/money                      查看金币
-/pay <玩家> <金额>          转账
-/baltop                     金币排行榜
-/spawn                      回世界出生点
-/heal /feed /fly            治疗、饱食、开关飞行
-# 管理员（权限等级 2+）
-/setspawn                   设置世界出生点
-/gm <survival|creative|adventure|spectator>
-/eco set|add|take <玩家> <金额>
-/eco start <金额>           设置新玩家初始金币
-/servername <名称>          修改右侧计分板服务器名称
-/ip [玩家]                  查看真实 IP（非本人需要权限 2）
-```
-
-## 运行与部署
-
-仓库中的 `horizon-native-mods/horizon_server_bundle` 是原生服务端模组，提供上述认证、Floodgate 与 TPA/Home 功能。GitHub Actions 工作流 `.github/workflows/build-server.yml` 会构建 Linux/Windows 服务端产物，并把原生模组包装入 `horizon-native-mods/`。
-
-运行前需要准备：
-
-1. Minecraft Java Edition 26.3 的游戏资源和官方服务端 JAR（通过 `horizon-prepare` 生成 `resources/`）；
-2. 便携 JDK、ViaProxy、Geyser 和对应配置（发行包/部署脚本中提供）；
-3. `gateways/geyser/key.pem`：16 字节随机 Floodgate 共享密钥，权限 `0600`，Geyser 配置 `java.auth-type: floodgate`；
-4. Geyser 的 `validate-bedrock-login: true` 保持开启；断网时 Bedrock Xbox 验证不可用，此时基岩新连接会被拒绝或要求本地认证，不应关闭校验降级。
-
-```powershell
-# Windows 首次联网部署（在发行包目录）
-powershell -ExecutionPolicy Bypass -File .\setup-server.ps1
-
-# 启动 / 状态 / 停止
-powershell -ExecutionPolicy Bypass -File .\启动服务器.ps1
-.\horizon-server --dir . status
-powershell -ExecutionPolicy Bypass -File .\停止服务器.ps1
-```
-
-统一配置、端口修改、IPv6、低配档和离线包说明见 [新手开服说明.md](新手开服说明.md) 与 [任务交接.md](任务交接.md)。
-
-## 当前边界
-
-- 这是测试发行阶段：公网部署前请根据实际规模调整防火墙、白名单、管理面板和认证策略。
-- Java 离线模式本身不验证正版账号；本项目的本地认证插件用于补齐账号门禁，但不等同于 Mojang 正版验证。
-- Floodgate 可信判断只接受 AES-128-GCM 标签验证通过的 Geyser 数据；密钥缺失、格式错误或标签失败时直接拒绝。
-- 当前原生模组使用聊天命令完成认证；密码对话框等客户端交互尚未纳入首个 MVP。
-- 基岩版需要互联网完成 Xbox 验证；Geyser 支持范围为 Bedrock 26.40～26.70。
+1. 备份现有 `horizon-engine` 与世界；
+2. 将 Linux 产物中的 `horizon-client` 放到服务端目录并命名为 `horizon-engine`；
+3. 按目标机 glibc 设置解释器与 RPATH（例如便携 glibc 目录）；
+4. 启动服务端并检查 `horizon-server status`、日志与地图区块。
 
 ## 归属与许可
 
-上游项目：[Horizon](https://github.com/horizon-rust/horizon)，Horizon 原项目采用 LGPL-3.0-or-later；保留的 MIT 部分见 `LICENSES/MIT.txt`，第三方组件声明见 `THIRD_PARTY_NOTICES.md`。
+上游项目：[Horizon](https://github.com/horizon-rust/horizon)，采用 LGPL-3.0-or-later；保留的 MIT 部分见 `LICENSES/MIT.txt`，第三方组件声明见 `THIRD_PARTY_NOTICES.md`。
 
 本项目不包含 Mojang 的游戏 JAR、资源文件或经反编译的游戏代码；运行所需游戏文件由使用者从自己的 Minecraft Java Edition 副本准备。Minecraft 是 Mojang Studios/Microsoft 的商标，本项目与 Mojang 或 Microsoft 无关联。
