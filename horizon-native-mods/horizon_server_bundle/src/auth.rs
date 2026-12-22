@@ -1928,4 +1928,30 @@ mod tests {
     fn short_passwords_are_refused() {
         assert!(hash_password("short").is_err());
     }
+
+    #[test]
+    fn ip_guard_blocks_after_repeated_failures() {
+        let mut state = AuthState::default();
+        let now = Instant::now();
+        for _ in 0..IP_FAIL_LIMIT - 1 {
+            assert!(state.record_failure("203.0.113.5", now).is_none());
+        }
+        assert!(state.record_failure("203.0.113.5", now).is_some());
+        assert!(state.blocked_seconds("203.0.113.5", now).is_some());
+        assert!(state.blocked_seconds("203.0.113.6", now).is_none());
+        state.clear_failures("203.0.113.5");
+        assert!(state.blocked_seconds("203.0.113.5", now).is_none());
+    }
+
+    #[test]
+    fn ip_guard_caps_registrations() {
+        let mut state = AuthState::default();
+        let now = Instant::now();
+        for _ in 0..IP_REG_LIMIT {
+            assert!(state.check_registration("203.0.113.9", now).is_ok());
+            state.record_registration("203.0.113.9", now);
+        }
+        assert!(state.check_registration("203.0.113.9", now).is_err());
+        assert!(state.check_registration("203.0.113.10", now).is_ok());
+    }
 }
