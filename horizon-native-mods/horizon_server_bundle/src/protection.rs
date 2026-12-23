@@ -5,9 +5,10 @@
 
 use mod_api::text::TextStyle;
 use mod_api::{
-    BreakBlockEvent, EntityPlaceEvent, ExplosionDetonateEvent, ExplosionStartEvent, Flow, HostSide,
-    Holder, Identifier, InteractionResult, LevelRandomHost, LivingIncomingDamageEvent, ServerHost,
-    ServerTickEvent, ServerTickPhase, Text, UseItemOnBlockEvent,
+    BreakBlockEvent, EntityPlaceEvent, ExplosionDetonateEvent, ExplosionStartEvent,
+    FarmlandTrampleEvent, Flow, Holder, HostSide, Identifier, InteractionResult, LevelRandomHost,
+    LivingIncomingDamageEvent, LoopContext, ServerHost, ServerTickEvent, ServerTickPhase, Text,
+    UseItemOnBlockEvent,
 };
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
@@ -28,48 +29,72 @@ struct Zone {
     max_y: i32,
     min_z: i32,
     max_z: i32,
-    pvp: bool,
+    no_pvp: bool,
 }
 
-/// Aetheria is shifted to blocks 1344..3103 x, 992..2703 z (spawn
-/// 1942,9,1852); the Medieval Port City sits west at 192..1263 / 1536..2319.
-/// The old city around the origin and the old palace stay protected as well.
+/// Five city regions plus the legacy origin city. The main city and Port are
+/// safe (no PvP); Cyber, Nether and the arena are open PvP districts. Every zone
+/// blocks griefing, fluids, explosions and farmland trampling for non-operators.
 const ZONES: &[Zone] = &[
     Zone {
-        min_x: 1328,
-        max_x: 3119,
+        // Aetheria built area 1488..2959 / 1136..2559 with a 16 block margin.
+        min_x: 1472,
+        max_x: 2975,
         min_y: -63,
         max_y: 319,
-        min_z: 976,
-        max_z: 2719,
-        pvp: true,
+        min_z: 1120,
+        max_z: 2575,
+        no_pvp: true,
     },
     Zone {
-        min_x: 160,
-        max_x: 1296,
+        // Port City 192..1263 / 1536..2319; hide-and-seek district.
+        min_x: 192,
+        max_x: 1263,
         min_y: -63,
         max_y: 319,
-        min_z: 1504,
-        max_z: 2352,
-        pvp: true,
+        min_z: 1536,
+        max_z: 2319,
+        no_pvp: true,
     },
     Zone {
+        // Cyber Meteor 3600..4687 / 848..1935.
+        min_x: 3584,
+        max_x: 4703,
+        min_y: -63,
+        max_y: 319,
+        min_z: 832,
+        max_z: 1951,
+        no_pvp: false,
+    },
+    Zone {
+        // Medieval Nether 1328..2399 / -2496..-1393.
+        min_x: 1312,
+        max_x: 2415,
+        min_y: -63,
+        max_y: 319,
+        min_z: -2512,
+        max_z: -1377,
+        no_pvp: false,
+    },
+    Zone {
+        // BEST Arena 3312..3423 / 1216..1327.
+        min_x: 3312,
+        max_x: 3423,
+        min_y: -63,
+        max_y: 319,
+        min_z: 1216,
+        max_z: 1327,
+        no_pvp: false,
+    },
+    Zone {
+        // Legacy origin city, kept protected after the main city moved.
         min_x: -355,
         max_x: 245,
         min_y: -63,
         max_y: 319,
         min_z: -501,
         max_z: 99,
-        pvp: true,
-    },
-    Zone {
-        min_x: 1780,
-        max_x: 2110,
-        min_y: 70,
-        max_y: 160,
-        min_z: 1634,
-        max_z: 1964,
-        pvp: true,
+        no_pvp: true,
     },
 ];
 
@@ -121,23 +146,30 @@ mod tests {
     use super::{in_protected, zone_at};
 
     #[test]
-    fn new_city_and_palace_are_protected() {
+    fn five_cities_and_legacy_city_are_protected() {
         assert!(in_protected(1942, 9, 1852));
-        assert!(in_protected(1344, 100, 992));
-        assert!(in_protected(3103, 0, 2703));
+        assert!(in_protected(1472, 100, 1120));
+        assert!(in_protected(2975, 100, 2575));
         assert!(in_protected(192, 100, 1536));
         assert!(in_protected(1263, 100, 2319));
-        assert!(in_protected(1945, 80, 1850));
-        assert!(!in_protected(3120, 80, 1852));
-        assert!(!in_protected(159, 80, 1852));
+        assert!(in_protected(3600, 100, 848));
+        assert!(in_protected(4687, 100, 1935));
+        assert!(in_protected(1328, 100, -2496));
+        assert!(in_protected(2399, 100, -1393));
+        assert!(in_protected(3312, 100, 1216));
+        assert!(in_protected(3423, 100, 1327));
+        assert!(in_protected(0, 80, -200));
+        assert!(!in_protected(1471, 80, 1852));
         assert!(!in_protected(0, 320, 0));
     }
 
     #[test]
-    fn spawn_zone_is_no_pvp() {
-        assert!(zone_at(1942, 9, 1852).is_some_and(|zone| zone.pvp));
-        assert!(zone_at(1945, 80, 1850).is_some_and(|zone| zone.pvp));
-        assert!(zone_at(676, 70, 2010).is_some_and(|zone| zone.pvp));
+    fn safe_cities_block_pvp_and_pvp_cities_allow_it() {
+        assert!(zone_at(1942, 9, 1852).is_some_and(|zone| zone.no_pvp));
+        assert!(zone_at(676, 73, 2042).is_some_and(|zone| zone.no_pvp));
+        assert!(zone_at(4075, 41, 1455).is_some_and(|zone| !zone.no_pvp));
+        assert!(zone_at(1869, -50, -1953).is_some_and(|zone| !zone.no_pvp));
+        assert!(zone_at(3373, 4, 1243).is_some_and(|zone| !zone.no_pvp));
         assert!(zone_at(9000, 80, 9000).is_none());
     }
 }
@@ -252,8 +284,23 @@ pub fn living_incoming_damage(
         pos[1].floor() as i32,
         pos[2].floor() as i32,
     )
-    .is_some_and(|zone| zone.pvp)
+    .is_some_and(|zone| zone.no_pvp)
     {
+        event.cancelled = true;
+        Flow::Cancel
+    } else {
+        Flow::Continue
+    }
+}
+
+/// Farmland in a protected city is never trampled by a player or mob. The
+/// hook carries no dimension, so it protects the same x/z columns in every
+/// level; the city regions are all in the overworld.
+pub fn farmland_trample(
+    _context: &dyn LoopContext,
+    event: &mut FarmlandTrampleEvent,
+) -> Flow {
+    if in_protected(event.pos[0], event.pos[1], event.pos[2]) {
         event.cancelled = true;
         Flow::Cancel
     } else {

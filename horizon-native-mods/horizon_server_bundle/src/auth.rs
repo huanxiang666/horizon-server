@@ -52,6 +52,12 @@ struct Account {
     registered_at: u64,
     last_login_at: u64,
     last_captcha_at: u64,
+    #[serde(default = "default_language")]
+    language: String,
+}
+
+fn default_language() -> String {
+    "zh".to_string()
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -764,6 +770,46 @@ fn take_restore_parts(
     )
 }
 
+/// The player's saved interface language ("zh" or "en"); unknown names default to Chinese.
+pub(crate) fn language_of(state: &Mutex<AuthState>, name: &str) -> String {
+    let state = lock(state);
+    state
+        .accounts
+        .as_ref()
+        .and_then(|accounts| accounts.accounts.get(&normalize_name(name)))
+        .map(|account| account.language.clone())
+        .filter(|language| language == "en" || language == "zh")
+        .unwrap_or_else(|| "zh".to_string())
+}
+
+/// Toggle a registered player's menu language and persist it in accounts.json.
+pub(crate) fn toggle_language(
+    state: &Mutex<AuthState>,
+    host: &mut dyn ServerHost,
+    name: &str,
+) -> Result<String, String> {
+    let mut state = lock(state);
+    ensure_accounts(host, &mut state);
+    if let Some(error) = &state.load_error {
+        return Err(error.clone());
+    }
+    let Some(mut next) = state.accounts.clone() else {
+        return Err("账号数据不可用 / Account data is unavailable".to_string());
+    };
+    let Some(account) = next.accounts.get_mut(&normalize_name(name)) else {
+        return Err("账号数据不存在 / Account not found".to_string());
+    };
+    account.language = if account.language == "en" {
+        "zh".to_string()
+    } else {
+        "en".to_string()
+    };
+    let language = account.language.clone();
+    save_accounts(host, &next)?;
+    state.accounts = Some(next);
+    Ok(language)
+}
+
 pub(crate) fn is_authenticated(state: &Mutex<AuthState>, uuid: u128) -> bool {
     let state = lock(state);
     state
@@ -918,7 +964,7 @@ pub fn player_logged_in(
         send(
             player,
             host,
-            "✅ 已识别本机登录会话（IP 未变），自动登录成功。",
+            "✅ 已识别本机登录会话（IP 未变），自动登录成功。 / Auto-login: same IP session recognized.",
         );
         return;
     }
@@ -1287,23 +1333,23 @@ fn step_prompt(phase: &Phase) -> Option<Text> {
     match phase {
         Phase::CaptchaPending { next } => match next {
             CaptchaNext::Login => Some(theme::t(
-                "步骤 1/2 · 已注册账户 · 输入 /c <字符> 或直接输入地图上的 2 位验证码",
+                "步骤 1/2 · 验证码 / Step 1/2 · Captcha: 看地图第9格 / Map slot 9 · /c <code>",
                 theme::GOLD,
                 true,
             )),
             CaptchaNext::Register => Some(theme::t(
-                "步骤 1/2 · 新账户 · 输入 /c <字符> 或直接输入地图上的 2 位验证码",
+                "步骤 1/2 · 验证码 / Step 1/2 · Captcha: 看地图第9格 / Map slot 9 · /c <code>",
                 theme::GOLD,
                 true,
             )),
         },
         Phase::LoginPending => Some(theme::t(
-            "步骤 2/2 · 账户已注册 · /login <密码> · 想换名请更换游戏名",
+            "步骤 2/2 · 登录 / Step 2/2 · Login: /login <密码/password> · 换名请换游戏名 / change name to register",
             theme::CYAN,
             true,
         )),
         Phase::RegisterPending => Some(theme::t(
-            "步骤 2/2 · 新账户，请设置密码：/reg <密码>",
+            "步骤 2/2 · 注册 / Step 2/2 · Register: /reg <密码/password>",
             theme::ORANGE,
             true,
         )),
@@ -1462,8 +1508,8 @@ fn handle_login(
     grant_flight(host, player, saved_abilities);
     crate::menu::give_clock(host, player);
     announce_join(host, player);
-    let mut msg = theme::t("✅ 登录成功 · ", theme::GREEN, true)
-        .append(theme::t(format!("欢迎回来，{name}"), theme::PINK, true));
+    let mut msg = theme::t("✅ 登录成功 / Logged in · ", theme::GREEN, true)
+        .append(theme::t(format!("欢迎回来 / Welcome back, {name}"), theme::PINK, true));
     msg = msg.append(Text::literal("\n")).append(theme::footer());
     send_styled(player, host, msg);
 }
@@ -1514,7 +1560,7 @@ fn handle_register(
                 tell(
                     player,
                     host,
-                    "⚠ 账户已注册，请输入密码：/login <密码> 或 /l <密码>；也可更换游戏名重新注册。",
+                    "⚠ 账户已注册 / Account exists：/login <密码/password> 或 /l；换名请换游戏名 / or change your game name.",
                 );
                 return;
             }
@@ -1529,7 +1575,7 @@ fn handle_register(
             .as_ref()
             .is_some_and(|accounts| accounts.accounts.contains_key(&key))
         {
-            tell(player, host, "⚠ 账户已注册，请输入密码：/login <密码>；也可更换游戏名重新注册。");
+            tell(player, host, "⚠ 账户已注册 / Account exists：/login <密码/password>；换名请换游戏名 / or change your game name.");
             return;
         }
         if state
@@ -1560,7 +1606,7 @@ fn handle_register(
         return;
     };
     if next.accounts.contains_key(&key) {
-        tell(player, host, "⚠ 账户已注册，请输入密码：/login <密码>；也可更换游戏名重新注册。");
+        tell(player, host, "⚠ 账户已注册 / Account exists：/login <密码/password>；换名请换游戏名 / or change your game name.");
         return;
     }
     if next.accounts.len() >= MAX_ACCOUNTS {
@@ -1590,6 +1636,7 @@ fn handle_register(
             registered_at: now,
             last_login_at: now,
             last_captcha_at: now,
+            language: "zh".to_string(),
         },
     );
     if let Err(error) = save_accounts(host, &next) {
@@ -1619,10 +1666,10 @@ fn handle_register(
     grant_flight(host, player, saved_abilities);
     crate::menu::give_clock(host, player);
     announce_join(host, player);
-    let mut msg = theme::t("✅ 注册成功 · ", theme::GREEN, true)
-        .append(theme::t("欢迎加入花式生存！", theme::PINK, true));
+    let mut msg = theme::t("✅ 注册成功 / Registered · ", theme::GREEN, true)
+        .append(theme::t("欢迎加入花式生存！ / Welcome to Fancy Survival!", theme::PINK, true));
     msg = msg.append(Text::literal("\n")).append(theme::t(
-        "下次登录使用 /login <密码> 或 /l <密码>",
+        "下次登录 / Next login: /login <密码/password> 或 /l",
         theme::CYAN,
         false,
     ));
@@ -1725,16 +1772,16 @@ fn handle_captcha_input(
         CaptchaNext::Register => actionbar(
             player,
             host,
-            theme::t("✅ 验证成功 · ", theme::GREEN, true)
-                .append(theme::t("新账户，请设置密码：", theme::ORANGE, true))
-                .append(theme::t("/reg <密码>", theme::GOLD, true)),
+            theme::t("✅ 验证成功 / Captcha OK · ", theme::GREEN, true)
+                .append(theme::t("注册 / Register: ", theme::ORANGE, true))
+                .append(theme::t("/reg <密码/password>", theme::GOLD, true)),
         ),
         CaptchaNext::Login => actionbar(
             player,
             host,
-            theme::t("✅ 验证成功 · ", theme::GREEN, true)
-                .append(theme::t("账户已注册，请输入密码：", theme::CYAN, true))
-                .append(theme::t("/login <密码>", theme::GOLD, true)),
+            theme::t("✅ 验证成功 / Captcha OK · ", theme::GREEN, true)
+                .append(theme::t("登录 / Login: ", theme::CYAN, true))
+                .append(theme::t("/login <密码/password>", theme::GOLD, true)),
         ),
     }
 }
@@ -1932,18 +1979,18 @@ mod tests {
     #[test]
     fn login_step_prompts_distinguish_registered_and_new_accounts() {
         let login = step_prompt(&Phase::LoginPending).expect("login prompt").plain();
-        assert!(login.contains("账户已注册"), "{login}");
+        assert!(login.contains("登录"), "{login}");
         assert!(login.contains("/login"), "{login}");
         assert!(login.contains("换名"), "{login}");
         let register = step_prompt(&Phase::RegisterPending).expect("register prompt").plain();
-        assert!(register.contains("新账户"), "{register}");
+        assert!(register.contains("注册"), "{register}");
         assert!(register.contains("/reg"), "{register}");
         let captcha_login = step_prompt(&Phase::CaptchaPending {
             next: CaptchaNext::Login,
         })
         .expect("captcha prompt")
         .plain();
-        assert!(captcha_login.contains("已注册账户"), "{captcha_login}");
+        assert!(captcha_login.contains("验证码"), "{captcha_login}");
         assert!(captcha_login.contains("/c"), "{captcha_login}");
     }
 

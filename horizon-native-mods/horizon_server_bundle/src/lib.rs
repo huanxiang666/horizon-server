@@ -3,6 +3,7 @@
 
 mod auth;
 mod claims;
+mod cities;
 mod economy;
 mod essentials;
 mod floodgate;
@@ -310,6 +311,14 @@ impl Hooks for ServerBundle {
         event: &mut mod_api::LivingIncomingDamageEvent<'_>,
     ) -> Flow {
         protection::living_incoming_damage(level, event)
+    }
+
+    fn farmland_trample(
+        &self,
+        context: &dyn mod_api::LoopContext,
+        event: &mut mod_api::FarmlandTrampleEvent,
+    ) -> Flow {
+        protection::farmland_trample(context, event)
     }
 }
 

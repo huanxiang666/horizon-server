@@ -141,7 +141,7 @@ impl Anticheat {
         })
     }
     /// Records an anticheat kick for `uuid` and returns the reconnect cooldown to enforce
-    /// (0 on the 1st kick in 30m, then 1m, 5m, 15m on repeat kicks).
+    /// (0 on the 1st kick in 30m, then 1m, 3m, 5m on repeat kicks).
     fn record_kick_cooldown(&mut self, uuid: u128, check: Option<Check>, now: Instant) -> Duration {
         let mut cooldowns = self
             .kick_cooldowns
@@ -156,8 +156,8 @@ impl Anticheat {
         let wait = match kicks {
             0 | 1 => Duration::ZERO,
             2 => Duration::from_secs(60),
-            3 => Duration::from_secs(300),
-            _ => Duration::from_secs(900),
+            3 => Duration::from_secs(180),
+            _ => Duration::from_secs(300),
         };
         cooldowns.insert(
             uuid,
@@ -977,18 +977,35 @@ impl Hub {
     }
 }
 
+fn kick_hint_zh(check: Check) -> &'static str {
+    match check {
+        Check::Combat => "非法战斗操作（请关闭自动攻击/战斗类模组）",
+        Check::Timer => "客户端加速（请关闭变速/计时类模组）",
+        Check::Ground | Check::Prediction | Check::Blatant => {
+            "异常移动（请关闭飞行/移动类模组）"
+        }
+    }
+}
+
 fn format_kick_message(check: Option<Check>, wait: Duration) -> String {
+    let wait_text = format_cooldown(wait);
     match (check, wait.is_zero()) {
-        (Some(check), true) => format!("Kicked by the server's anticheat: {}.", check.kick_hint()),
-        (Some(check), false) => format!(
-            "Kicked by the server's anticheat: {}. Try again in {}.",
-            check.kick_hint(),
-            format_cooldown(wait)
+        (Some(check), true) => format!(
+            "服务器反作弊断开连接：{}。 | Kicked by the server's anticheat: {}.",
+            kick_hint_zh(check),
+            check.kick_hint()
         ),
-        (None, true) => "Kicked by the server's anticheat.".to_owned(),
+        (Some(check), false) => format!(
+            "服务器反作弊临时封禁：{}。请等待 {} 后再试。 | Kicked by the server's anticheat: {}. Try again in {}.",
+            kick_hint_zh(check),
+            wait_text,
+            check.kick_hint(),
+            wait_text
+        ),
+        (None, true) => "服务器反作弊断开连接。 | Kicked by the server's anticheat.".to_owned(),
         (None, false) => format!(
-            "Kicked by the server's anticheat. Try again in {}.",
-            format_cooldown(wait)
+            "服务器反作弊临时封禁：请等待 {} 后再试。 | Kicked by the server's anticheat. Try again in {}.",
+            wait_text, wait_text
         ),
     }
 }
@@ -1312,7 +1329,7 @@ mod tests {
             Duration::ZERO
         );
         assert!(ac.reconnect_wait(42, t0).is_none());
-        // 2nd, 3rd, 4th kicks within 30m escalate: 60s -> 300s -> 900s, keeping the latest check.
+        // 2nd, 3rd, 4th kicks within 30m escalate: 60s -> 180s -> 300s, keeping the latest check.
         let t1 = t0 + Duration::from_secs(10);
         assert_eq!(
             ac.record_kick_cooldown(42, Some(Check::Ground), t1),
@@ -1330,16 +1347,16 @@ mod tests {
         let t2 = t1 + Duration::from_secs(70);
         assert_eq!(
             ac.record_kick_cooldown(42, Some(Check::Timer), t2),
-            Duration::from_secs(300)
+            Duration::from_secs(180)
         );
         assert_eq!(
             ac.reconnect_wait(42, t2 + Duration::from_secs(60)),
-            Some((Duration::from_secs(240), Some(Check::Timer)))
+            Some((Duration::from_secs(120), Some(Check::Timer)))
         );
-        let t3 = t2 + Duration::from_secs(310);
+        let t3 = t2 + Duration::from_secs(190);
         assert_eq!(
             ac.record_kick_cooldown(42, Some(Check::Blatant), t3),
-            Duration::from_secs(900)
+            Duration::from_secs(300)
         );
 
         // After 30m clean window, resets back to 1st kick (0s).
@@ -1354,25 +1371,25 @@ mod tests {
     fn kick_message_includes_check_reason_and_optional_wait() {
         assert_eq!(
             format_kick_message(Some(Check::Combat), Duration::ZERO),
-            "Kicked by the server's anticheat: invalid combat actions (disable combat or auto-attack mods)."
+            "服务器反作弊断开连接：非法战斗操作（请关闭自动攻击/战斗类模组）。 | Kicked by the server's anticheat: invalid combat actions (disable combat or auto-attack mods)."
         );
         assert_eq!(
             format_kick_message(Some(Check::Timer), Duration::from_secs(60)),
-            "Kicked by the server's anticheat: client tick speed mismatch (disable timer/speed mods). Try again in 1m."
+            "服务器反作弊临时封禁：客户端加速（请关闭变速/计时类模组）。请等待 1m 后再试。 | Kicked by the server's anticheat: client tick speed mismatch (disable timer/speed mods). Try again in 1m."
         );
         for check in [Check::Ground, Check::Prediction, Check::Blatant] {
             assert_eq!(
                 format_kick_message(Some(check), Duration::from_secs(90)),
-                "Kicked by the server's anticheat: invalid movement (disable movement or flight mods). Try again in 1m 30s."
+                "服务器反作弊临时封禁：异常移动（请关闭飞行/移动类模组）。请等待 1m 30s 后再试。 | Kicked by the server's anticheat: invalid movement (disable movement or flight mods). Try again in 1m 30s."
             );
         }
         assert_eq!(
             format_kick_message(None, Duration::ZERO),
-            "Kicked by the server's anticheat."
+            "服务器反作弊断开连接。 | Kicked by the server's anticheat."
         );
         assert_eq!(
             format_kick_message(None, Duration::from_secs(60)),
-            "Kicked by the server's anticheat. Try again in 1m."
+            "服务器反作弊临时封禁：请等待 1m 后再试。 | Kicked by the server's anticheat. Try again in 1m."
         );
     }
 
@@ -1402,7 +1419,7 @@ mod tests {
         );
         assert_eq!(
             hub.guests[0].left_reason,
-            "Kicked by the server's anticheat: invalid combat actions (disable combat or auto-attack mods)."
+            "服务器反作弊断开连接：非法战斗操作（请关闭自动攻击/战斗类模组）。 | Kicked by the server's anticheat: invalid combat actions (disable combat or auto-attack mods)."
         );
         assert!(events.iter().any(|e| matches!(
             e,
@@ -1425,7 +1442,7 @@ mod tests {
         );
         assert_eq!(
             hub.guests[0].left_reason,
-            "Kicked by the server's anticheat: invalid movement (disable movement or flight mods). Try again in 1m."
+            "服务器反作弊临时封禁：异常移动（请关闭飞行/移动类模组）。请等待 1m 后再试。 | Kicked by the server's anticheat: invalid movement (disable movement or flight mods). Try again in 1m."
         );
 
         // Reconnect during the cooldown keeps the same helpful reason alongside the remaining wait.
@@ -1436,7 +1453,7 @@ mod tests {
         assert!(hub.anticheat_reject_cooldown(conn, uuid));
         assert!(
             hub.guests[0].left_reason.starts_with(
-                "Kicked by the server's anticheat: invalid movement (disable movement or flight mods). Try again in "
+                "服务器反作弊临时封禁：异常移动（请关闭飞行/移动类模组）。请等待 "
             ),
             "unexpected cooldown message: {}",
             hub.guests[0].left_reason
@@ -1455,7 +1472,7 @@ mod tests {
         assert!(
             hub.guests[0]
                 .left_reason
-                .starts_with("Kicked by the server's anticheat. Try again in "),
+                .starts_with("服务器反作弊临时封禁：请等待 "),
             "unexpected fallback message: {}",
             hub.guests[0].left_reason
         );
