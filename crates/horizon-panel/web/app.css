@@ -256,6 +256,12 @@ body.modal-open { overflow: hidden; }
 .presets button { padding: 5px 8px; font-size: 11px; border-radius: 7px; border: 1px solid var(--line); background: rgba(255,255,255,.04); color: #cbd5e1; }
 .presets button:hover { border-color: rgba(110,231,255,.45); color: var(--text); }
 .terminal-output { flex: 1; min-height: 300px; max-height: 58vh; margin: 0; padding: 14px; overflow: auto; border: 1px solid rgba(148,163,184,.22); border-radius: 12px; background: #050914; color: #dbeafe; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12.5px; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; }
+.terminal-output .term-line { display: block; }
+.terminal-output .term-chat { color: #FFD166; font-weight: 600; }
+.terminal-output .term-you { color: #5FE1FF; font-weight: 600; }
+.terminal-output .term-error { color: #FF6B6B; }
+.terminal-output .term-warn { color: #FBBF24; }
+.quick-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .terminal-form { display: flex; align-items: center; gap: 8px; }
 .terminal-form .prompt { color: #34d399; font-family: ui-monospace, monospace; font-weight: 700; }
 .terminal-form input { flex: 1; min-width: 0; background: #050914; color: #dbeafe; border-color: rgba(52,211,153,.3); font-family: ui-monospace, monospace; }

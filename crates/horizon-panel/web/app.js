@@ -1243,6 +1243,43 @@ async function closeTerminal(id) {
   }
 }
 
+function terminalLineKind(line) {
+  if (line.startsWith("> ")) return "term-you";
+  if (/\/(ERROR|FATAL)\]/.test(line)) return "term-error";
+  if (/\/WARN\]/.test(line)) return "term-warn";
+  if (/\]: System chat:/.test(line)) return "term-chat";
+  if (/\]: (<[^>]+>|\[[^\]]+\] )/.test(line) && !/\[Supervisor\//.test(line)) return "term-chat";
+  return "";
+}
+
+function terminalLineElement(line) {
+  const span = document.createElement("span");
+  span.className = `term-line ${terminalLineKind(line)}`.trim();
+  span.textContent = line;
+  return span;
+}
+
+function renderTerminalOutput(lines, emptyText) {
+  const box = $("terminal-output");
+  box.replaceChildren();
+  if (!lines || !lines.length) {
+    box.textContent = emptyText || "（暂无输出）";
+    return;
+  }
+  for (const line of lines) {
+    box.append(terminalLineElement(line), document.createTextNode("\n"));
+  }
+  box.scrollTop = box.scrollHeight;
+}
+
+function appendTerminalOutput(lines) {
+  const box = $("terminal-output");
+  for (const line of lines) {
+    box.append(terminalLineElement(line), document.createTextNode("\n"));
+  }
+  box.scrollTop = box.scrollHeight;
+}
+
 async function loadTerminalOutput() {
   if (state.terminalBusy) return;
   const id = state.activeTerminal;
@@ -1256,7 +1293,7 @@ async function loadTerminalOutput() {
     const terminal = data.terminal;
     const index = state.terminals.findIndex((item) => item.id === id);
     if (index >= 0) state.terminals[index] = terminal;
-    $("terminal-output").textContent = (data.lines || []).join("\n") || "（暂无输出）";
+    renderTerminalOutput(data.lines || [], "（暂无输出）");
     if (atBottom) output.scrollTop = output.scrollHeight;
     updateTerminalMeta();
     const tabName = document.querySelector(`.terminal-tab[data-id="${CSS.escape(id)}"] .tab-name`);
@@ -1283,9 +1320,7 @@ async function sendTerminalLine(line) {
     state.historyIndex = -1;
     $("terminal-input").value = "";
     if (data.output) {
-      const output = $("terminal-output");
-      output.textContent += `${output.textContent ? "\n" : ""}> ${text}\n${data.output}`;
-      output.scrollTop = output.scrollHeight;
+      appendTerminalOutput([`> ${text}`, ...String(data.output).split("\n")]);
     }
     setTimeout(loadTerminalOutput, 180);
   } catch (error) {
@@ -1622,6 +1657,30 @@ function bindEvents() {
   $("terminal-form").addEventListener("submit", (event) => {
     event.preventDefault();
     sendTerminalLine($("terminal-input").value);
+  });
+  const quickCommands = {
+    unregister: { build: (name) => `unregister ${name}` },
+    kick: { build: (name) => `kick ${name}` },
+    ban: { build: (name, reason) => `ban ${name}${reason ? ` ${reason}` : ""}`, reason: true },
+    pardon: { build: (name) => `pardon ${name}` },
+    op: { build: (name) => `op ${name}` },
+    deop: { build: (name) => `deop ${name}` },
+  };
+  $("terminal-quick-actions").addEventListener("click", async (event) => {
+    const button = event.target.closest("button[data-quick]");
+    if (!button) return;
+    const terminal = activeTerminalInfo();
+    if (!terminal || terminal.kind !== "game") {
+      toast("请先选择游戏控制台 / Select the game console first", "bad");
+      return;
+    }
+    const spec = quickCommands[button.dataset.quick];
+    if (!spec) return;
+    const name = window.prompt(`${button.textContent.trim()}: 玩家名 / Player name`);
+    if (!name || !name.trim()) return;
+    let reason = "";
+    if (spec.reason) reason = window.prompt("原因 / Reason (optional)") || "";
+    await sendTerminalLine(spec.build(name.trim(), reason.trim()));
   });
   $("terminal-stop").addEventListener("click", () => terminalAction("stop"));
   $("terminal-restart").addEventListener("click", () => terminalAction("restart"));

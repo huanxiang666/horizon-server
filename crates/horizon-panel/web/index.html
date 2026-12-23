@@ -162,6 +162,14 @@
           <button id="terminal-clear" class="ghost small" type="button">滚动到底部</button>
         </div>
         <div id="terminal-presets" class="presets"></div>
+        <div id="terminal-quick-actions" class="quick-actions" role="group" aria-label="快捷指令">
+          <button type="button" class="small" data-quick="unregister">取消注册</button>
+          <button type="button" class="small" data-quick="kick">踢出</button>
+          <button type="button" class="small" data-quick="ban">封禁</button>
+          <button type="button" class="small" data-quick="pardon">解封</button>
+          <button type="button" class="small" data-quick="op">设为 OP</button>
+          <button type="button" class="small" data-quick="deop">取消 OP</button>
+        </div>
         <pre id="terminal-output" class="terminal-output" aria-live="polite"></pre>
         <form id="terminal-form" class="terminal-form">
           <span class="prompt">$</span>
