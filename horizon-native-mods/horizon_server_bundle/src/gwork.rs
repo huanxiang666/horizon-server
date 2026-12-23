@@ -2,6 +2,7 @@
 //! free claim per player per round, and paid lottery draws. State lives in
 //! `gwork.json` in the world's mod data so restarting cannot mint extra claims.
 
+use crate::auth::{self, AuthState};
 use crate::economy::{self, EconomyState};
 use crate::menu;
 use crate::gwork_names;
@@ -236,11 +237,15 @@ fn broadcast(host: &mut dyn ServerHost, text: impl Into<String>) {
     let _ = host.messages().broadcast(Text::literal(text));
 }
 
-fn broadcast_text(host: &mut dyn ServerHost, text: Text) {
-    let _ = host.messages().broadcast(text);
+fn broadcast_text(auth: &Mutex<AuthState>, host: &mut dyn ServerHost, text: Text) {
+    for player in host.players().server_players() {
+        if auth::is_authenticated(auth, player.uuid()) {
+            let _ = player.tell(host, text.clone());
+        }
+    }
 }
 
-fn start_round(state: &mut GworkState, host: &mut dyn ServerHost) {
+fn start_round(state: &mut GworkState, auth: &Mutex<AuthState>, host: &mut dyn ServerHost) {
     ensure(state, host);
     let online = host.players().server_players().len().max(1);
     let pools = state.pools.clone().unwrap_or_default();
@@ -289,7 +294,7 @@ fn start_round(state: &mut GworkState, host: &mut dyn ServerHost) {
                 theme::GOLD,
                 false,
             ));
-        broadcast_text(host, msg);
+        broadcast_text(auth, host, msg);
     }
 }
 
@@ -365,6 +370,7 @@ fn claim(
 fn lottery(
     state: &Mutex<GworkState>,
     economy: &Mutex<EconomyState>,
+    auth: &Mutex<AuthState>,
     host: &mut dyn ServerHost,
     player: PlayerRef,
     cost: i64,
@@ -420,7 +426,7 @@ fn lottery(
         ))
         .append(Text::literal("\n"))
         .append(theme::footer());
-    broadcast_text(host, msg);
+    broadcast_text(auth, host, msg);
 }
 
 fn status(state: &Mutex<GworkState>, host: &mut dyn ServerHost, player: PlayerRef) {
@@ -507,6 +513,7 @@ pub fn open_menu(state: &Mutex<GworkState>, host: &mut dyn ServerHost, player: P
 pub fn menu_clicked(
     state: &Mutex<GworkState>,
     economy: &Mutex<EconomyState>,
+    auth: &Mutex<AuthState>,
     host: &mut dyn ServerHost,
     event: &MenuClickedEvent,
 ) -> bool {
@@ -519,10 +526,10 @@ pub fn menu_clicked(
     };
     match event.slot {
         10 => claim(state, economy, host, player),
-        12 => lottery(state, economy, host, player, 100),
-        13 => lottery(state, economy, host, player, 1000),
-        14 => lottery(state, economy, host, player, 5000),
-        15 => lottery(state, economy, host, player, 10000),
+        12 => lottery(state, economy, auth, host, player, 100),
+        13 => lottery(state, economy, auth, host, player, 1000),
+        14 => lottery(state, economy, auth, host, player, 5000),
+        15 => lottery(state, economy, auth, host, player, 10000),
         16 => status(state, host, player),
         22 => {
             host.close_menu(event.uuid);
@@ -541,6 +548,7 @@ pub fn menu_closed(state: &Mutex<GworkState>, event: &MenuClosedEvent) {
 
 pub fn server_tick(
     state: &Mutex<GworkState>,
+    auth: &Mutex<AuthState>,
     host: &mut dyn ServerHost,
     event: &mut ServerTickEvent<'_>,
 ) {
@@ -554,7 +562,7 @@ pub fn server_tick(
         .as_ref()
         .is_some_and(|file| file.next_round_at <= now());
     if due {
-        start_round(&mut state, host);
+        start_round(&mut state, auth, host);
     }
 }
 
@@ -565,6 +573,7 @@ pub fn register_commands(event: &mut mod_api::RegisterCommandsEvent<'_>) {
 pub fn registered_player_command(
     state: &Mutex<GworkState>,
     economy: &Mutex<EconomyState>,
+    auth: &Mutex<AuthState>,
     host: &mut dyn ServerHost,
     event: &mut RegisteredPlayerCommandEvent<'_>,
 ) -> Flow {
@@ -583,7 +592,7 @@ pub fn registered_player_command(
         Some("claim") => claim(state, economy, host, player),
         Some("menu") => open_menu(state, host, player),
         Some(value) => match value.parse::<i64>() {
-            Ok(cost) => lottery(state, economy, host, player, cost),
+            Ok(cost) => lottery(state, economy, auth, host, player, cost),
             Err(_) => {
                 let _ = player.tell(
                     host,

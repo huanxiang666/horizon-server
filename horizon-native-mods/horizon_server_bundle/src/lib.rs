@@ -86,7 +86,7 @@ impl Hooks for ServerBundle {
         auth::server_tick(&self.auth, host, event);
         essentials::server_tick(&self.essentials, host, event);
         claims::server_tick(&self.claims, host, event);
-        gwork::server_tick(&self.gwork, host, event);
+        gwork::server_tick(&self.gwork, &self.auth, host, event);
         protection::server_tick(&self.auth, host, event);
         scoreboard::tick(&self.scoreboard, &self.economy, &self.vip, host, event);
     }
@@ -147,7 +147,7 @@ impl Hooks for ServerBundle {
         if matches!(flow, Flow::Cancel) {
             return flow;
         }
-        let flow = gwork::registered_player_command(&self.gwork, &self.economy, host, event);
+        let flow = gwork::registered_player_command(&self.gwork, &self.economy, &self.auth, host, event);
         if matches!(flow, Flow::Cancel) {
             return flow;
         }
@@ -272,7 +272,7 @@ impl Hooks for ServerBundle {
     }
 
     fn menu_clicked(&self, host: &mut dyn ServerHost, event: &mut MenuClickedEvent) {
-        if gwork::menu_clicked(&self.gwork, &self.economy, host, event) {
+        if gwork::menu_clicked(&self.gwork, &self.economy, &self.auth, host, event) {
             return;
         }
         if claims::menu_clicked(&self.claims, host, event) {

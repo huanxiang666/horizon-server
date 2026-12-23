@@ -514,60 +514,167 @@ fn glyph(c: char) -> [u8; 7] {
     }
 }
 
-fn draw_captcha(code: &str, noise: &[u8; 32]) -> Vec<u8> {
+fn draw_captcha(code: &str, noise: &[u8; 128]) -> Vec<u8> {
+    let mut seed = 0x9E37_79B9u32;
+    for byte in noise {
+        seed = seed.rotate_left(5) ^ u32::from(*byte);
+    }
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed
+    };
     let mut pixels = vec![MAP_BACKGROUND; MAP_LEN];
+    let backgrounds = [20 * 4, 20 * 4 + 1, 20 * 4 + 2, 28 * 4 + 1, 29 * 4 + 1, 12 * 4 + 1];
+    let decoys = [28 * 4 + 1, 12 * 4 + 1, 22 * 4 + 1, 19 * 4 + 1, 29 * 4 + 1, 14 * 4 + 1];
+    let foregrounds = [8 * 4 + 2, 8 * 4 + 3, 4 * 4 + 2, 18 * 4 + 2];
+    // Noisy, non-uniform background: blocks, stripes and random speckles make
+    // the map much harder to OCR while keeping the two bright glyphs legible.
     for y in 0..MAP_SIZE {
         for x in 0..MAP_SIZE {
-            if x < 2 || y < 2 || x >= MAP_SIZE - 2 || y >= MAP_SIZE - 2 {
-                pixels[y * MAP_SIZE + x] = MAP_BORDER;
-            } else if noise[(x / 8 + y / 8) % noise.len()] & 0x0f == 0 {
+            let value = next();
+            if x < 3 || y < 3 || x >= MAP_SIZE - 3 || y >= MAP_SIZE - 3 {
+                pixels[y * MAP_SIZE + x] = if (x + y + (value as usize)) % 3 == 0 {
+                    backgrounds[(value as usize >> 3) % backgrounds.len()]
+                } else {
+                    MAP_BORDER
+                };
+            } else if value % 5 == 0 {
+                pixels[y * MAP_SIZE + x] = backgrounds[(value as usize >> 5) % backgrounds.len()];
+            } else if value % 17 == 0 {
                 pixels[y * MAP_SIZE + x] = MAP_BORDER;
             }
         }
     }
-    // Diagonal interference lines and scattered speckles.
-    for x in 2..MAP_SIZE - 2 {
-        let y1 = (x / 2 + usize::from(noise[x % noise.len()] & 0x0f)) % MAP_SIZE;
-        let y2 = (MAP_SIZE - 1)
-            .saturating_sub((x / 2 + usize::from(noise[(x / 3) % noise.len()] & 0x07)) % MAP_SIZE);
-        if y1 >= 2 && y1 < MAP_SIZE - 2 {
-            pixels[y1 * MAP_SIZE + x] = MAP_BORDER;
-        }
-        if y2 >= 2 && y2 < MAP_SIZE - 2 {
-            pixels[y2 * MAP_SIZE + x] = MAP_BORDER;
+    // Random stripes and blocks.
+    for _ in 0..28 {
+        let value = next();
+        let color = decoys[(value as usize >> 7) % decoys.len()];
+        if value & 1 == 0 {
+            let y = 4 + (value as usize >> 9) % (MAP_SIZE - 8);
+            let start = (value as usize >> 16) % (MAP_SIZE / 2);
+            let len = 18 + ((value as usize >> 20) % 70);
+            for x in start..(start + len).min(MAP_SIZE - 4) {
+                if x >= 4 {
+                    pixels[y * MAP_SIZE + x] = color;
+                }
+            }
+        } else {
+            let x = 4 + (value as usize >> 9) % (MAP_SIZE - 8);
+            let start = (value as usize >> 16) % (MAP_SIZE / 2);
+            let len = 16 + ((value as usize >> 20) % 64);
+            for y in start..(start + len).min(MAP_SIZE - 4) {
+                if y >= 4 {
+                    pixels[y * MAP_SIZE + x] = color;
+                }
+            }
         }
     }
-    let scale = 9usize;
-    let glyph_width = 5 * scale;
-    let gap = 8usize;
+    for _ in 0..18 {
+        let value = next();
+        let color = decoys[(value as usize >> 5) % decoys.len()];
+        let x = 5 + (value as usize >> 9) % (MAP_SIZE - 16);
+        let y = 5 + (value as usize >> 17) % (MAP_SIZE - 16);
+        let size = 2 + (value as usize >> 25) % 6;
+        for dy in 0..size {
+            for dx in 0..size {
+                if x + dx < MAP_SIZE - 3 && y + dy < MAP_SIZE - 3 {
+                    pixels[(y + dy) * MAP_SIZE + x + dx] = color;
+                }
+            }
+        }
+    }
+    // Scattered decoy glyphs in low-contrast colours.
+    for index in 0..7 {
+        let value = next();
+        let ch = CAPTCHA_CHARSET[(value as usize >> 4) % CAPTCHA_CHARSET.len()] as char;
+        let scale = 4 + ((value as usize >> 12) % 3);
+        let origin_x = 6 + ((value as usize >> 16) % (MAP_SIZE - 6 * scale - 12));
+        let origin_y = 6 + ((value as usize >> 22) % (MAP_SIZE - 7 * scale - 12));
+        draw_glyph(
+            &mut pixels,
+            ch,
+            origin_x,
+            origin_y,
+            scale,
+            decoys[(index + (value as usize >> 8)) % decoys.len()],
+            0,
+        );
+    }
+    // The real code: larger, brighter, slightly jittered and sheared.
     let count = code.chars().count().max(1);
+    let glyph_width = 5 * 9;
+    let gap = 8usize;
     let total_width = glyph_width * count + gap * count.saturating_sub(1);
     let start_x = MAP_SIZE.saturating_sub(total_width) / 2;
-    let start_y = MAP_SIZE.saturating_sub(7 * scale) / 2;
+    let start_y = (MAP_SIZE.saturating_sub(7 * 9)) / 2;
     for (index, ch) in code.chars().enumerate() {
-        let rows = glyph(ch);
-        let jitter = usize::from(noise[(index + 7) % noise.len()] & 0x03);
-        let origin_x = start_x + index * (glyph_width + gap);
-        let origin_y = start_y + jitter;
-        for (row_index, row) in rows.iter().enumerate() {
-            for col in 0..5 {
-                if row & (1 << (4 - col)) != 0 {
-                    for dy in 0..scale {
-                        for dx in 0..scale {
-                            let x = origin_x + col * scale + dx;
-                            let y = origin_y + row_index * scale + dy;
-                            if x < MAP_SIZE - 2 && y < MAP_SIZE - 2 && x >= 2 && y >= 2 {
-                                pixels[y * MAP_SIZE + x] = MAP_FOREGROUND;
-                            }
+        let value = next();
+        let scale = 8 + (value as usize % 3);
+        let origin_x = start_x + index * (glyph_width + gap) + (value as usize >> 5) % 3;
+        let origin_y = start_y + ((value as usize >> 9) % 7).saturating_sub(3);
+        let color = foregrounds[(value as usize >> 14) % foregrounds.len()];
+        let shear = ((value as usize >> 18) % 5).saturating_sub(2);
+        draw_glyph(&mut pixels, ch, origin_x, origin_y, scale, color, shear);
+    }
+    // Fine interference over the glyphs: thin dashed lines and sparse dots.
+    for _ in 0..24 {
+        let value = next();
+        let color = backgrounds[(value as usize >> 6) % backgrounds.len()];
+        let x0 = 4 + (value as usize >> 10) % (MAP_SIZE - 8);
+        let y0 = 4 + (value as usize >> 16) % (MAP_SIZE - 8);
+        let len = 10 + ((value as usize >> 22) % 36);
+        for step in 0..len {
+            let x = x0 + step;
+            let y = y0 + (step / 3) % 3;
+            if x < MAP_SIZE - 3 && y < MAP_SIZE - 3 {
+                if (value as usize + step) % 4 == 0 {
+                    pixels[y * MAP_SIZE + x] = MAP_BORDER;
+                }
+            }
+        }
+    }
+    for _ in 0..700 {
+        let value = next();
+        let x = 3 + (value as usize >> 7) % (MAP_SIZE - 6);
+        let y = 3 + (value as usize >> 15) % (MAP_SIZE - 6);
+        pixels[y * MAP_SIZE + x] = decoys[(value as usize >> 24) % decoys.len()];
+    }
+    pixels
+}
+
+fn draw_glyph(
+    pixels: &mut [u8],
+    ch: char,
+    origin_x: usize,
+    origin_y: usize,
+    scale: usize,
+    color: u8,
+    shear: usize,
+) {
+    let rows = glyph(ch);
+    for (row_index, row) in rows.iter().enumerate() {
+        let shift = if shear == 0 {
+            0
+        } else {
+            ((row_index as isize - 3) * shear as isize / 2).max(0) as usize
+        };
+        for col in 0..5 {
+            if row & (1 << (4 - col)) != 0 {
+                for dy in 0..scale {
+                    for dx in 0..scale {
+                        let x = origin_x + shift + col * scale + dx;
+                        let y = origin_y + row_index * scale + dy;
+                        if x < MAP_SIZE - 3 && y < MAP_SIZE - 3 && x >= 3 && y >= 3 {
+                            pixels[y * MAP_SIZE + x] = color;
                         }
                     }
                 }
             }
         }
     }
-    pixels
 }
-
 fn map_stack(host: &dyn ServerHost, map_id: i32) -> Result<ItemStack, String> {
     let identifier =
         Identifier::parse("minecraft:filled_map").map_err(|error| format!("{error:?}"))?;
@@ -588,14 +695,14 @@ fn issue_captcha(
     uuid: u128,
 ) -> Result<(), String> {
     let code = generate_captcha()?;
-    let mut noise = [0u8; 32];
+    let mut noise = [0u8; 128];
     getrandom::fill(&mut noise).map_err(|error| format!("生成噪声失败: {error}"))?;
     let colors = draw_captcha(&code, &noise);
     let map_id = state.allocate_map_id();
     let mut stack = map_stack(host, map_id)?;
-    let map_name = theme::t("🍓 花式生存 · 验证码地图", theme::PINK, true);
+    let map_name = theme::t("🍓 花式生存 · 地图", theme::PINK, true);
     let map_lore = [theme::t(
-        "看地图上的 2 位字符 · 输入 /c <字符> 或直接输入",
+        "看地图上的 2 位字符 · 输入 /c <字符> 或 /1A",
         theme::CYAN,
         false,
     )];
@@ -967,7 +1074,7 @@ pub fn player_logged_in(
         send(
             player,
             host,
-            "✅ 已识别本机登录会话（IP 未变），自动登录成功。 / Auto-login: same IP session recognized.",
+            "✅ 已识别本机登录会话（IP 未变），自动登录成功。",
         );
         return;
     }
@@ -1175,7 +1282,7 @@ pub fn server_tick(
             .sessions
             .iter_mut()
             .filter_map(|(uuid, session)| {
-                if now.duration_since(session.last_bar) < Duration::from_secs(2) {
+                if now.duration_since(session.last_bar) < Duration::from_secs(4) {
                     return None;
                 }
                 session.bar_english = !session.bar_english;
@@ -1297,12 +1404,22 @@ fn is_auth_command(root: &str) -> bool {
 
 pub fn player_command(
     auth: &Mutex<AuthState>,
-    _host: &mut dyn ServerHost,
+    host: &mut dyn ServerHost,
     event: &mut PlayerCommandEvent<'_>,
 ) -> Flow {
     let root = command_root(event.command);
     if is_authenticated(auth, event.player) || is_auth_command(root) {
         return Flow::Continue;
+    }
+    if is_captcha_phase(auth, event.player)
+        && root.chars().count() == CAPTCHA_LEN
+        && root.chars().all(|c| c.is_ascii_alphanumeric())
+    {
+        if let Some(player) = host.player(event.player) {
+            handle_captcha_input(auth, host, player, root);
+        }
+        event.cancelled = true;
+        return Flow::Cancel;
     }
     event.cancelled = true;
     event.replies.push(Text::literal(
@@ -1421,31 +1538,34 @@ fn tell(player: PlayerRef, host: &mut dyn ServerHost, message: &str) {
 }
 
 fn step_prompt(phase: &Phase, english: bool) -> Option<Text> {
-    let text = match phase {
+    let (label, command) = match phase {
         Phase::CaptchaPending { .. } => {
             if english {
-                "Step 1/2 · Captcha: look at map slot 9 · /c <code>"
+                ("Step 1/2 · Captcha: map slot 9 · ", "/c <code> or /1A")
             } else {
-                "步骤 1/2 · 验证码：看第9格地图 · /c <字符>"
+                ("步骤 1/2 · 验证码：看第9格地图 · ", "/c <字符> 或 /1A")
             }
         }
         Phase::LoginPending => {
             if english {
-                "Step 2/2 · Login: /login <password> · change name to register"
+                ("Step 2/2 · Login: ", "/login <password>")
             } else {
-                "步骤 2/2 · 登录：/login <密码> · 换名请换游戏名"
+                ("步骤 2/2 · 登录：", "/login <密码>")
             }
         }
         Phase::RegisterPending => {
             if english {
-                "Step 2/2 · Register: /reg <password>"
+                ("Step 2/2 · Register: ", "/reg <password>")
             } else {
-                "步骤 2/2 · 注册：/reg <密码>"
+                ("步骤 2/2 · 注册：", "/reg <密码>")
             }
         }
         Phase::Authenticated => return None,
     };
-    Some(theme::t(text, theme::GOLD, true))
+    Some(
+        theme::t(label, theme::CYAN, true)
+            .append(theme::t(command, theme::GOLD, true)),
+    )
 }
 
 fn handle_login(
@@ -1599,11 +1719,9 @@ fn handle_login(
     grant_flight(host, player, saved_abilities);
     crate::menu::give_clock(host, player);
     announce_join(host, player);
-    let mut msg = theme::t(format!("✅ 登录成功 · 欢迎回来，{name}"), theme::GREEN, true);
-    msg = msg
+    let msg = theme::t(format!("✅ 登录成功 · 欢迎回来，{name}"), theme::GREEN, true)
         .append(Text::literal("\n"))
-        .append(theme::t(format!("✅ Logged in · Welcome back, {name}"), theme::CYAN, true));
-    msg = msg.append(Text::literal("\n")).append(theme::footer());
+        .append(theme::footer());
     send_styled(player, host, msg);
 }
 
@@ -1785,7 +1903,7 @@ fn handle_captcha_input(
         return;
     }
     let mut state = lock(auth);
-    let (next, code, ip) = {
+    let (next, code, ip, saved_slot, saved_selected) = {
         let Some(session) = state.sessions.get(&uuid) else {
             drop(state);
             tell(player, host, "登录会话已失效，请重新连接。");
@@ -1803,6 +1921,8 @@ fn handle_captcha_input(
             next,
             session.code.clone().unwrap_or_default(),
             session.real_ip.clone(),
+            session.saved_slot.clone(),
+            session.saved_selected,
         )
     };
     if code != input {
@@ -1855,7 +1975,7 @@ fn handle_captcha_input(
     let Some(session) = state.sessions.get_mut(&uuid) else {
         return;
     };
-    session.phase = match next {
+    session.phase = match next.clone() {
         CaptchaNext::Register => Phase::RegisterPending,
         CaptchaNext::Login => Phase::LoginPending,
     };
@@ -1863,21 +1983,40 @@ fn handle_captcha_input(
     session.map_id = None;
     session.captcha_failures = 0;
     drop(state);
-    match next {
-        CaptchaNext::Register => actionbar(
-            player,
-            host,
-            theme::t("✅ 验证成功 / Captcha OK · ", theme::GREEN, true)
-                .append(theme::t("注册 / Register: ", theme::ORANGE, true))
-                .append(theme::t("/reg <密码/password>", theme::GOLD, true)),
+    // The map has done its job: remove it from the hand immediately and put
+    // back whatever occupied slot 9 before the challenge.
+    if let Err(error) = player.set_inventory_slot(host, MAP_SLOT, saved_slot.flatten()) {
+        log::warn!("auth: could not restore map slot after captcha: {error:?}");
+    }
+    if let Some(selected) = saved_selected {
+        let _ = player.set_selected_slot(host, selected);
+    }
+    let (subtitle_label, command, action_label) = match next {
+        CaptchaNext::Register => (
+            "Captcha OK · 输入 ",
+            "/reg <密码/password>",
+            " 注册",
         ),
-        CaptchaNext::Login => actionbar(
-            player,
-            host,
-            theme::t("✅ 验证成功 / Captcha OK · ", theme::GREEN, true)
-                .append(theme::t("登录 / Login: ", theme::CYAN, true))
-                .append(theme::t("/login <密码/password>", theme::GOLD, true)),
+        CaptchaNext::Login => (
+            "Captcha OK · 输入 ",
+            "/login <密码/password>",
+            " 登录",
         ),
+    };
+    let _ = player.title_times(host, 10, 70, 10);
+    let _ = player.title(host, theme::t("✅ 验证通过", theme::GREEN, true));
+    let _ = player.subtitle(
+        host,
+        theme::t(subtitle_label, theme::CYAN, true)
+            .append(theme::t(command, theme::GOLD, true))
+            .append(theme::t(action_label, theme::CYAN, true)),
+    );
+    let phase = match next {
+        CaptchaNext::Register => Phase::RegisterPending,
+        CaptchaNext::Login => Phase::LoginPending,
+    };
+    if let Some(prompt) = step_prompt(&phase, false) {
+        actionbar(player, host, prompt);
     }
 }
 
