@@ -29,6 +29,15 @@ const MAP_SLOT: u32 = 8;
 const MAP_ID_BASE: i32 = 1_000_000_000;
 const CAPTCHA_CHARSET: &[u8; 32] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const CAPTCHA_LEN: usize = 2;
+/// Two-letter command roots already in the server tree: never generate these
+/// as captcha codes, and never consume them as `/1A` captcha shortcuts.
+const RESERVED_CAPTCHA_COMMANDS: &[&str] = &["OP", "TP", "ME", "XP", "TM", "CP", "GM", "IP"];
+const CHAT_BLOCK_AFTER_LOGIN: Duration = Duration::from_secs(3);
+const CHAT_SPAM_WINDOW: Duration = Duration::from_secs(10);
+const CHAT_SPAM_LIMIT: usize = 5;
+const CHAT_LONG_WINDOW: Duration = Duration::from_secs(30);
+const CHAT_LONG_LIMIT: usize = 3;
+const CHAT_LONG_LEN: usize = 80;
 const MAP_SIZE: usize = 128;
 const MAP_LEN: usize = MAP_SIZE * MAP_SIZE;
 const MAP_BORDER: u8 = 28 * 4 + 1;
@@ -121,6 +130,7 @@ struct Session {
     username: String,
     last_bar: Instant,
     bar_english: bool,
+    chat_block_until: Option<Instant>,
 }
 
 #[derive(Clone, Debug)]
@@ -137,6 +147,12 @@ struct IpGuard {
     blocked_until: Option<Instant>,
 }
 
+#[derive(Debug, Default)]
+struct ChatGuard {
+    recent: Vec<Instant>,
+    long_recent: Vec<Instant>,
+}
+
 #[derive(Debug)]
 pub struct AuthState {
     accounts: Option<AccountsFile>,
@@ -145,6 +161,7 @@ pub struct AuthState {
     next_map_id: i32,
     ip_guards: HashMap<String, IpGuard>,
     global_registrations: Vec<Instant>,
+    chat_guard: HashMap<u128, ChatGuard>,
 }
 
 impl Default for AuthState {
@@ -156,6 +173,7 @@ impl Default for AuthState {
             next_map_id: MAP_ID_BASE,
             ip_guards: HashMap::new(),
             global_registrations: Vec::new(),
+            chat_guard: HashMap::new(),
         }
     }
 }
@@ -403,13 +421,25 @@ fn needs_password_upgrade(encoded: &str) -> bool {
     !encoded.starts_with("$argon2")
 }
 
+fn is_reserved_captcha_code(code: &str) -> bool {
+    RESERVED_CAPTCHA_COMMANDS
+        .iter()
+        .any(|reserved| reserved.eq_ignore_ascii_case(code))
+}
+
 fn generate_captcha() -> Result<String, String> {
-    let mut bytes = [0u8; CAPTCHA_LEN];
-    getrandom::fill(&mut bytes).map_err(|error| format!("生成验证码失败: {error}"))?;
-    Ok(bytes
-        .into_iter()
-        .map(|byte| CAPTCHA_CHARSET[usize::from(byte & 31)] as char)
-        .collect())
+    for _ in 0..64 {
+        let mut bytes = [0u8; CAPTCHA_LEN];
+        getrandom::fill(&mut bytes).map_err(|error| format!("生成验证码失败: {error}"))?;
+        let code: String = bytes
+            .into_iter()
+            .map(|byte| CAPTCHA_CHARSET[usize::from(byte & 31)] as char)
+            .collect();
+        if !is_reserved_captcha_code(&code) {
+            return Ok(code);
+        }
+    }
+    Err("生成验证码失败：可用验证码不足".to_string())
 }
 
 fn glyph(c: char) -> [u8; 7] {
@@ -983,6 +1013,7 @@ pub fn player_logged_in(
                     username: event.name.to_string(),
                 last_bar: Instant::now(),
                 bar_english: false,
+                chat_block_until: Some(Instant::now() + CHAT_BLOCK_AFTER_LOGIN),
                 },
             );
             drop(state);
@@ -1065,6 +1096,7 @@ pub fn player_logged_in(
                 username: event.name.to_string(),
             last_bar: Instant::now(),
             bar_english: false,
+            chat_block_until: Some(Instant::now() + CHAT_BLOCK_AFTER_LOGIN),
             },
         );
         drop(state);
@@ -1140,6 +1172,7 @@ pub fn player_logged_in(
             username: event.name.to_string(),
         last_bar: Instant::now(),
         bar_english: false,
+        chat_block_until: None,
         },
     );
     let load_error = state.load_error.clone();
@@ -1173,7 +1206,7 @@ pub fn player_logged_in(
                 tell(player, host, "❌ 发送验证码地图失败，请稍后重试。");
             } else {
                 drop(state);
-                let _ = player.title_times(host, 10, 70, 10);
+                let _ = player.title_times(host, 10, 180, 20);
                 let _ = player.title(host, theme::t("🍓 花式生存", theme::PINK, true));
                 let _ = player.subtitle(
                     host,
@@ -1220,6 +1253,7 @@ pub fn player_leaving(
     }
     let (saved_inventory, saved_slot, saved_selected, saved_abilities, saved_location) = {
         let mut state = lock(auth);
+        state.chat_guard.remove(&event.player);
         let Some(session) = state.sessions.get_mut(&event.player) else {
             return;
         };
@@ -1282,7 +1316,7 @@ pub fn server_tick(
             .sessions
             .iter_mut()
             .filter_map(|(uuid, session)| {
-                if now.duration_since(session.last_bar) < Duration::from_secs(4) {
+                if now.duration_since(session.last_bar) < Duration::from_secs(6) {
                     return None;
                 }
                 session.bar_english = !session.bar_english;
@@ -1345,12 +1379,138 @@ pub fn broadcast_message(_auth: &Mutex<AuthState>, event: &mut BroadcastMessageE
     Flow::Continue
 }
 
+fn contains_blocked_link(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("http://") || lower.contains("https://") || lower.contains("www.") {
+        return true;
+    }
+    let suffixes = [
+        "com", "net", "org", "cn", "xyz", "top", "io", "gg", "me", "cc", "tv", "shop",
+        "vip", "link", "site", "online", "club", "ru", "su", "tk", "ml", "ga", "cf", "gq",
+        "dev", "app", "live", "fun", "icu", "buzz", "info", "biz", "pro", "mobi", "asia",
+        "name", "wang", "xin", "ltd", "store", "tech", "space", "website", "host", "cloud",
+    ];
+    for token in lower.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                ',' | '，'
+                    | '。'
+                    | ';'
+                    | '；'
+                    | '!'
+                    | '！'
+                    | '?'
+                    | '？'
+                    | '('
+                    | ')'
+                    | '['
+                    | ']'
+                    | '<'
+                    | '>'
+                    | '|'
+                    | '/'
+                    | '\\'
+                    | '"'
+                    | '\''
+            )
+    }) {
+        let token = token.trim_matches(|c: char| matches!(c, '.' | '-' | '_'));
+        let Some(dot) = token.rfind('.') else {
+            continue;
+        };
+        let suffix = &token[dot + 1..];
+        if suffixes.contains(&suffix) {
+            return true;
+        }
+    }
+    false
+}
+
+fn contains_ascii_word(haystack: &str, word: &str) -> bool {
+    let mut start = 0;
+    while let Some(found) = haystack[start..].find(word) {
+        let index = start + found;
+        let before_ok = haystack[..index]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_ascii_alphanumeric());
+        let after = index + word.len();
+        let after_ok = haystack[after..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_ascii_alphanumeric());
+        if before_ok && after_ok {
+            return true;
+        }
+        start = index + word.len();
+    }
+    false
+}
+
+fn contains_abuse(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    const ZH: &[&str] = &[
+        "傻逼", "傻b", "煞笔", "操你妈", "草泥马", "你妈死了", "去死", "脑残", "智障",
+        "狗东西", "畜生", "杂种", "贱人", "婊子", "强奸", "色情", "约炮", "代练", "卖挂",
+        "出售外挂", "低价出", "加群", "加qq", "加微信", "vx", "v信", "刷金币", "免费领",
+        "点击链接",
+    ];
+    const EN: &[&str] = &[
+        "fuck", "shit", "bitch", "asshole", "cunt", "nigger", "nigga", "retard", "whore",
+        "slut", "motherfucker", "faggot", "dick",
+    ];
+    ZH.iter().any(|word| lower.contains(word))
+        || EN.iter().any(|word| contains_ascii_word(&lower, word))
+}
+
 pub fn server_chat(
     auth: &Mutex<AuthState>,
     host: &mut dyn ServerHost,
     event: &mut ServerChatEvent<'_>,
 ) -> Flow {
     if is_authenticated(auth, event.player) {
+        let blocked_until = lock(auth)
+            .sessions
+            .get(&event.player)
+            .and_then(|session| session.chat_block_until);
+        if blocked_until.is_some_and(|until| Instant::now() < until) {
+            event.cancelled = true;
+            if let Some(player) = host.player(event.player) {
+                tell(player, host, "登录后 3 秒内暂不能聊天，请稍候。");
+            }
+            return Flow::Cancel;
+        }
+        let raw = event.raw_text.trim().to_string();
+        let blocked = {
+            let mut state = lock(auth);
+            let now = Instant::now();
+            let guard = state.chat_guard.entry(event.player).or_default();
+            guard
+                .recent
+                .retain(|at| now.duration_since(*at) <= CHAT_SPAM_WINDOW);
+            guard
+                .long_recent
+                .retain(|at| now.duration_since(*at) <= CHAT_LONG_WINDOW);
+            guard.recent.push(now);
+            if raw.chars().count() >= CHAT_LONG_LEN {
+                guard.long_recent.push(now);
+            }
+            guard.recent.len() > CHAT_SPAM_LIMIT
+                || guard.long_recent.len() > CHAT_LONG_LIMIT
+                || contains_blocked_link(&raw)
+                || contains_abuse(&raw)
+        };
+        if blocked {
+            event.cancelled = true;
+            if let Some(player) = host.player(event.player) {
+                let name = player.name(host).unwrap_or_default();
+                let line = theme::t("[仅自己可见] ", theme::ORANGE, true)
+                    .append(theme::t(format!("<{name}> {raw}"), theme::WHITE, false));
+                let _ = player.tell(host, line);
+            }
+            return Flow::Cancel;
+        }
         return Flow::Continue;
     }
     event.cancelled = true;
@@ -1402,18 +1562,44 @@ fn is_auth_command(root: &str) -> bool {
     )
 }
 
+fn chat_block_active(auth: &Mutex<AuthState>, uuid: u128) -> bool {
+    lock(auth)
+        .sessions
+        .get(&uuid)
+        .and_then(|session| session.chat_block_until)
+        .is_some_and(|until| Instant::now() < until)
+}
+
+fn is_chat_output_command(root: &str) -> bool {
+    matches!(
+        root,
+        "say" | "me" | "msg" | "tell" | "w" | "teammsg" | "tm" | "tellraw"
+    )
+}
+
 pub fn player_command(
     auth: &Mutex<AuthState>,
     host: &mut dyn ServerHost,
     event: &mut PlayerCommandEvent<'_>,
 ) -> Flow {
     let root = command_root(event.command);
-    if is_authenticated(auth, event.player) || is_auth_command(root) {
+    if is_authenticated(auth, event.player) {
+        if is_chat_output_command(root) && chat_block_active(auth, event.player) {
+            event.cancelled = true;
+            event
+                .replies
+                .push(Text::literal("登录后 3 秒内暂不能聊天，请稍候。"));
+            return Flow::Cancel;
+        }
+        return Flow::Continue;
+    }
+    if is_auth_command(root) {
         return Flow::Continue;
     }
     if is_captcha_phase(auth, event.player)
         && root.chars().count() == CAPTCHA_LEN
         && root.chars().all(|c| c.is_ascii_alphanumeric())
+        && !is_reserved_captcha_code(root)
     {
         if let Some(player) = host.player(event.player) {
             handle_captcha_input(auth, host, player, root);
@@ -1713,6 +1899,7 @@ fn handle_login(
     session.captcha_failures = 0;
     session.code = None;
     session.map_id = None;
+    session.chat_block_until = Some(Instant::now() + CHAT_BLOCK_AFTER_LOGIN);
     drop(state);
     restore_location(host, player, saved_location);
     restore_inventory(host, player, saved_inventory, saved_slot, saved_selected);
@@ -1871,6 +2058,7 @@ fn handle_register(
     session.captcha_failures = 0;
     session.code = None;
     session.map_id = None;
+    session.chat_block_until = Some(Instant::now() + CHAT_BLOCK_AFTER_LOGIN);
     drop(state);
     restore_location(host, player, saved_location);
     restore_inventory(host, player, saved_inventory, saved_slot, saved_selected);
@@ -2003,7 +2191,7 @@ fn handle_captcha_input(
             " 登录",
         ),
     };
-    let _ = player.title_times(host, 10, 70, 10);
+    let _ = player.title_times(host, 10, 180, 20);
     let _ = player.title(host, theme::t("✅ 验证通过", theme::GREEN, true));
     let _ = player.subtitle(
         host,
@@ -2237,6 +2425,25 @@ mod tests {
         }, true).expect("captcha prompt").plain();
         assert!(captcha_en.contains("Captcha"), "{captcha_en}");
         assert!(captcha_en.contains("/c"), "{captcha_en}");
+    }
+
+    #[test]
+    fn captcha_never_uses_reserved_two_letter_commands() {
+        for _ in 0..200 {
+            let code = generate_captcha().unwrap();
+            assert!(!is_reserved_captcha_code(&code), "{code}");
+        }
+    }
+
+    #[test]
+    fn chat_filter_catches_links_and_abuse() {
+        assert!(contains_blocked_link("join example.com now"));
+        assert!(contains_blocked_link("https://example.org/x"));
+        assert!(contains_blocked_link("discord.gg/abc"));
+        assert!(!contains_blocked_link("normal chat 1.2"));
+        assert!(contains_abuse("you are a bitch"));
+        assert!(contains_abuse("加群领福利"));
+        assert!(!contains_abuse("hello everyone"));
     }
 
     #[test]

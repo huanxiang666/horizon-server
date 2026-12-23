@@ -156,8 +156,8 @@ impl Anticheat {
         let wait = match kicks {
             0 | 1 => Duration::ZERO,
             2 => Duration::from_secs(60),
-            3 => Duration::from_secs(180),
-            _ => Duration::from_secs(300),
+            3 => Duration::from_secs(120),
+            _ => Duration::from_secs(180),
         };
         cooldowns.insert(
             uuid,
@@ -1329,7 +1329,7 @@ mod tests {
             Duration::ZERO
         );
         assert!(ac.reconnect_wait(42, t0).is_none());
-        // 2nd, 3rd, 4th kicks within 30m escalate: 60s -> 180s -> 300s, keeping the latest check.
+        // 2nd, 3rd, 4th kicks within 30m escalate: 60s -> 120s -> 180s, keeping the latest check.
         let t1 = t0 + Duration::from_secs(10);
         assert_eq!(
             ac.record_kick_cooldown(42, Some(Check::Ground), t1),
@@ -1347,16 +1347,16 @@ mod tests {
         let t2 = t1 + Duration::from_secs(70);
         assert_eq!(
             ac.record_kick_cooldown(42, Some(Check::Timer), t2),
-            Duration::from_secs(180)
+            Duration::from_secs(120)
         );
         assert_eq!(
             ac.reconnect_wait(42, t2 + Duration::from_secs(60)),
-            Some((Duration::from_secs(120), Some(Check::Timer)))
+            Some((Duration::from_secs(60), Some(Check::Timer)))
         );
         let t3 = t2 + Duration::from_secs(190);
         assert_eq!(
             ac.record_kick_cooldown(42, Some(Check::Blatant), t3),
-            Duration::from_secs(300)
+            Duration::from_secs(180)
         );
 
         // After 30m clean window, resets back to 1st kick (0s).

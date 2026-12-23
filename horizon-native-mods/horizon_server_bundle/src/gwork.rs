@@ -35,6 +35,9 @@ struct GworkFile {
     round_id: u64,
     #[serde(default)]
     next_round_at: u64,
+    /// Unix time when the last authenticated player left; zero while active.
+    #[serde(default)]
+    paused_at: u64,
     #[serde(default)]
     coins: i64,
     #[serde(default)]
@@ -247,7 +250,13 @@ fn broadcast_text(auth: &Mutex<AuthState>, host: &mut dyn ServerHost, text: Text
 
 fn start_round(state: &mut GworkState, auth: &Mutex<AuthState>, host: &mut dyn ServerHost) {
     ensure(state, host);
-    let online = host.players().server_players().len().max(1);
+    let online = host
+        .players()
+        .server_players()
+        .iter()
+        .filter(|player| auth::is_authenticated(auth, player.uuid()))
+        .count()
+        .max(1);
     let pools = state.pools.clone().unwrap_or_default();
     let mut rewards = Vec::new();
     for pool in pools.iter().filter(|pool| pool.min_players <= online) {
@@ -265,6 +274,7 @@ fn start_round(state: &mut GworkState, auth: &Mutex<AuthState>, host: &mut dyn S
     };
     file.round_id += 1;
     file.next_round_at = now() + ROUND_SECONDS;
+    file.paused_at = 0;
     file.coins = coins;
     file.rewards = rewards;
     file.claimed.clear();
@@ -555,8 +565,45 @@ pub fn server_tick(
     if !matches!(event.phase, ServerTickPhase::ServerTickEnd { .. }) {
         return;
     }
+    let online = host
+        .players()
+        .server_players()
+        .iter()
+        .filter(|player| auth::is_authenticated(auth, player.uuid()))
+        .count();
     let mut state = lock(state);
     ensure(&mut state, host);
+    if online == 0 {
+        // Pause the round timer while nobody is authenticated. The elapsed
+        // pause is added back when the first player returns.
+        let mut changed = false;
+        if let Some(file) = state.file.as_mut() {
+            if file.paused_at == 0 {
+                file.paused_at = now();
+                changed = true;
+            }
+        }
+        if changed {
+            if let Err(error) = save(&mut state, host) {
+                log::warn!("gwork: {error}");
+            }
+        }
+        return;
+    }
+    let mut resumed = false;
+    if let Some(file) = state.file.as_mut() {
+        if file.paused_at != 0 {
+            let elapsed = now().saturating_sub(file.paused_at);
+            file.next_round_at = file.next_round_at.saturating_add(elapsed);
+            file.paused_at = 0;
+            resumed = true;
+        }
+    }
+    if resumed {
+        if let Err(error) = save(&mut state, host) {
+            log::warn!("gwork: {error}");
+        }
+    }
     let due = state
         .file
         .as_ref()

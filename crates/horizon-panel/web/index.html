@@ -170,6 +170,20 @@
           <button type="button" class="small" data-quick="op">设为 OP</button>
           <button type="button" class="small" data-quick="deop">取消 OP</button>
         </div>
+        <form id="terminal-quick-form" class="quick-command-form">
+          <select id="quick-command-kind" aria-label="快捷指令类型">
+            <option value="unregister">取消注册</option>
+            <option value="kick">踢出</option>
+            <option value="ban">封禁</option>
+            <option value="pardon">解封</option>
+            <option value="op">设为 OP</option>
+            <option value="deop">取消 OP</option>
+          </select>
+          <input id="quick-command-player" placeholder="玩家名" maxlength="16" required autocomplete="off" spellcheck="false" aria-label="玩家名">
+          <input id="quick-command-reason" placeholder="原因（仅封禁需要）" maxlength="200" autocomplete="off" aria-label="封禁原因">
+          <button type="submit" class="primary small">执行</button>
+        </form>
+        <div id="terminal-quick-result" class="quick-command-result" aria-live="polite"></div>
         <pre id="terminal-output" class="terminal-output" aria-live="polite"></pre>
         <form id="terminal-form" class="terminal-form">
           <span class="prompt">$</span>

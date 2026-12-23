@@ -1309,10 +1309,10 @@ async function sendTerminalLine(line) {
   const id = state.activeTerminal;
   if (!id) {
     toast("请先创建或选择一个终端", "bad");
-    return;
+    return null;
   }
   const text = (line ?? "").trim();
-  if (!text) return;
+  if (!text) return null;
   try {
     const data = await api("POST", "/api/terminal/input", { id, line: text });
     state.terminalHistory.push(text);
@@ -1323,8 +1323,10 @@ async function sendTerminalLine(line) {
       appendTerminalOutput([`> ${text}`, ...String(data.output).split("\n")]);
     }
     setTimeout(loadTerminalOutput, 180);
+    return data;
   } catch (error) {
     toast(error.message, "bad");
+    return null;
   }
 }
 
@@ -1666,21 +1668,63 @@ function bindEvents() {
     op: { build: (name) => `op ${name}` },
     deop: { build: (name) => `deop ${name}` },
   };
-  $("terminal-quick-actions").addEventListener("click", async (event) => {
+  const quickKind = $("quick-command-kind");
+  const quickPlayer = $("quick-command-player");
+  const quickReason = $("quick-command-reason");
+  const quickResult = $("terminal-quick-result");
+  function setQuickResult(text, bad = false) {
+    quickResult.textContent = text;
+    quickResult.classList.toggle("bad", bad);
+  }
+  function syncQuickReason() {
+    const isBan = quickKind.value === "ban";
+    quickReason.disabled = !isBan;
+    quickReason.placeholder = isBan ? "原因（可选）" : "原因（仅封禁需要）";
+    if (!isBan) quickReason.value = "";
+  }
+  syncQuickReason();
+  quickKind.addEventListener("change", syncQuickReason);
+  $("terminal-quick-actions").addEventListener("click", (event) => {
     const button = event.target.closest("button[data-quick]");
     if (!button) return;
+    quickKind.value = button.dataset.quick;
+    syncQuickReason();
+    quickPlayer.focus();
+  });
+  $("terminal-quick-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
     const terminal = activeTerminalInfo();
     if (!terminal || terminal.kind !== "game") {
-      toast("请先选择游戏控制台 / Select the game console first", "bad");
+      setQuickResult("请先选择游戏控制台 / Select the game console first", true);
       return;
     }
-    const spec = quickCommands[button.dataset.quick];
-    if (!spec) return;
-    const name = window.prompt(`${button.textContent.trim()}: 玩家名 / Player name`);
-    if (!name || !name.trim()) return;
-    let reason = "";
-    if (spec.reason) reason = window.prompt("原因 / Reason (optional)") || "";
-    await sendTerminalLine(spec.build(name.trim(), reason.trim()));
+    const spec = quickCommands[quickKind.value];
+    const name = quickPlayer.value.trim();
+    if (!spec || !name) {
+      setQuickResult("请填写玩家名 / Player name required", true);
+      return;
+    }
+    const line = spec.build(name, quickReason.value.trim());
+    setQuickResult("已发送，等待结果…");
+    const data = await sendTerminalLine(line);
+    const immediate = (data && data.output ? String(data.output).trim() : "");
+    if (immediate) {
+      const last = immediate.split("\n").filter((row) => row.trim()).pop() || immediate;
+      setQuickResult(last, /错误|失败|error|failed/i.test(last));
+      return;
+    }
+    const id = terminal.id;
+    setTimeout(async () => {
+      try {
+        const output = await api("GET", `/api/terminal/output?id=${encodeURIComponent(id)}&lines=40`);
+        const rows = (output.lines || []).map((row) => row.trim()).filter(Boolean);
+        const hit = [...rows].reverse().find((row) => /\[accounts\]|已取消注册|未找到账号|unregistered|Account not found/i.test(row)) || rows[rows.length - 1] || "";
+        if (hit) setQuickResult(hit, /未找到|错误|失败|error|failed/i.test(hit));
+        else setQuickResult("已发送，详见终端输出 / Sent; see terminal output");
+      } catch (error) {
+        setQuickResult("已发送，详见终端输出 / Sent; see terminal output");
+      }
+    }, 700);
   });
   $("terminal-stop").addEventListener("click", () => terminalAction("stop"));
   $("terminal-restart").addEventListener("click", () => terminalAction("restart"));

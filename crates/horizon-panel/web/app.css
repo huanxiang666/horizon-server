@@ -262,6 +262,12 @@ body.modal-open { overflow: hidden; }
 .terminal-output .term-error { color: #FF6B6B; }
 .terminal-output .term-warn { color: #FBBF24; }
 .quick-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.quick-command-form { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.quick-command-form select, .quick-command-form input { min-width: 0; background: #050914; color: #dbeafe; border-color: rgba(52,211,153,.3); font-family: ui-monospace, monospace; }
+.quick-command-form #quick-command-player { width: 150px; }
+.quick-command-form #quick-command-reason { flex: 1; min-width: 180px; }
+.quick-command-result { min-height: 1.4em; font-size: 12px; color: #5FE1FF; }
+.quick-command-result.bad { color: #FF6B6B; }
 .terminal-form { display: flex; align-items: center; gap: 8px; }
 .terminal-form .prompt { color: #34d399; font-family: ui-monospace, monospace; font-weight: 700; }
 .terminal-form input { flex: 1; min-width: 0; background: #050914; color: #dbeafe; border-color: rgba(52,211,153,.3); font-family: ui-monospace, monospace; }
