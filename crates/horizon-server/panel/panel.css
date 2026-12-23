@@ -347,14 +347,16 @@ select option { background: var(--base); color: #fff; }
 .log .t { color: var(--ink-45); }
 .log .warn { color: var(--warn); }
 .log .error { color: var(--danger); }
-.log .chat { color: var(--ink); }
-.log .you { color: var(--accent-soft); }
+.log .chat { color: #FFD166; font-weight: 600; }
+.log .you { color: #5FE1FF; font-weight: 600; }
 .log .sup { color: var(--ink-60); }
 .jump { position: absolute; right: 20px; bottom: 76px; background: var(--plate-float); box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35); }
 .command { display: flex; align-items: center; gap: 10px; padding: 12px 12px 12px 18px; box-shadow: inset 0 1px 0 var(--rule); }
 .command .prompt { font: 600 14px var(--mono); color: var(--accent-soft); }
 .command input { flex: 1; font-family: var(--mono); font-size: 13px; background: transparent; padding-left: 0; }
 .command input:focus { background: transparent; border-color: transparent; }
+.quick-actions { display: flex; flex-wrap: wrap; gap: 8px; padding: 10px 18px; border-top: 1px solid var(--rule); }
+.quick-actions button { flex: 0 0 auto; }
 
 /* Sign-in and gone. */
 .gate { min-height: 100vh; display: grid; place-items: center; padding: 16px; }

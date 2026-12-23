@@ -3,12 +3,13 @@
 //! them for non-operators; the spawn area is also a no-PvP zone so nobody can be
 //! camped at the spawn point. Operators (permission level 2+) keep the bypass.
 
+use crate::theme;
 use mod_api::text::TextStyle;
 use mod_api::{
     BreakBlockEvent, EntityPlaceEvent, ExplosionDetonateEvent, ExplosionStartEvent,
     FarmlandTrampleEvent, Flow, Holder, HostSide, Identifier, InteractionResult, LevelRandomHost,
-    LivingIncomingDamageEvent, LoopContext, ServerHost, ServerTickEvent, ServerTickPhase, Text,
-    UseItemOnBlockEvent,
+    LivingDestroyBlockEvent, LivingIncomingDamageEvent, LoopContext, ServerHost, ServerTickEvent,
+    ServerTickPhase, SignChangedEvent, Text, UseItemOnBlockEvent,
 };
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
@@ -299,6 +300,50 @@ pub fn living_incoming_damage(
 pub fn farmland_trample(
     _context: &dyn LoopContext,
     event: &mut FarmlandTrampleEvent,
+) -> Flow {
+    if in_protected(event.pos[0], event.pos[1], event.pos[2]) {
+        event.cancelled = true;
+        Flow::Cancel
+    } else {
+        Flow::Continue
+    }
+}
+
+/// A player finishing a sign edit in a protected city: keep the old text.
+/// Operators keep the ability to edit signs; reading signs is unaffected.
+pub fn sign_changed(host: &mut dyn ServerHost, event: &mut SignChangedEvent<'_>) -> Flow {
+    if event.dimension != "minecraft:overworld"
+        || !in_protected(event.pos[0], event.pos[1], event.pos[2])
+    {
+        return Flow::Continue;
+    }
+    let is_op = host
+        .player(event.player)
+        .and_then(|player| player.permission_level(host))
+        .is_some_and(|level| level >= 2);
+    if is_op {
+        return Flow::Continue;
+    }
+    event.cancelled = true;
+    if let Some(player) = host.player(event.player) {
+        let _ = player.tell(
+            host,
+            theme::t(
+                "此区域禁止修改告示牌。 / Sign editing is disabled in this protected area.",
+                theme::RED,
+                true,
+            ),
+        );
+    }
+    Flow::Cancel
+}
+
+/// Withers, the dragon, ravagers and other living mobs cannot break blocks in
+/// protected cities; this closes the block-breaking path that bypasses TNT
+/// explosion checks.
+pub fn living_destroy_block(
+    _host: &mut dyn ServerHost,
+    event: &mut LivingDestroyBlockEvent<'_>,
 ) -> Flow {
     if in_protected(event.pos[0], event.pos[1], event.pos[2]) {
         event.cancelled = true;

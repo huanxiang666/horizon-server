@@ -120,6 +120,7 @@ struct Session {
     real_ip: String,
     username: String,
     last_bar: Instant,
+    bar_english: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -874,6 +875,7 @@ pub fn player_logged_in(
                     real_ip,
                     username: event.name.to_string(),
                 last_bar: Instant::now(),
+                bar_english: false,
                 },
             );
             drop(state);
@@ -955,6 +957,7 @@ pub fn player_logged_in(
                 real_ip,
                 username: event.name.to_string(),
             last_bar: Instant::now(),
+            bar_english: false,
             },
         );
         drop(state);
@@ -1029,6 +1032,7 @@ pub fn player_logged_in(
             real_ip: real_ip.clone(),
             username: event.name.to_string(),
         last_bar: Instant::now(),
+        bar_english: false,
         },
     );
     let load_error = state.load_error.clone();
@@ -1053,7 +1057,7 @@ pub fn player_logged_in(
         );
         return;
     }
-    let prompt = step_prompt(&phase);
+    let prompt = step_prompt(&phase, false);
     match phase {
         Phase::CaptchaPending { next: _ } => {
             let mut state = lock(auth);
@@ -1174,7 +1178,8 @@ pub fn server_tick(
                 if now.duration_since(session.last_bar) < Duration::from_secs(2) {
                     return None;
                 }
-                let text = step_prompt(&session.phase)?;
+                session.bar_english = !session.bar_english;
+                let text = step_prompt(&session.phase, session.bar_english)?;
                 session.last_bar = now;
                 Some((*uuid, text))
             })
@@ -1276,7 +1281,17 @@ fn command_root(command: &str) -> &str {
 fn is_auth_command(root: &str) -> bool {
     matches!(
         root,
-        "login" | "l" | "register" | "reg" | "r" | "captcha" | "c" | "cp" | "changepassword"
+        "login"
+            | "l"
+            | "register"
+            | "reg"
+            | "r"
+            | "captcha"
+            | "c"
+            | "cp"
+            | "changepassword"
+            | "unregister"
+            | "delaccount"
     )
 }
 
@@ -1296,6 +1311,80 @@ pub fn player_command(
     Flow::Cancel
 }
 
+/// Delete a registered account by game name. Shared by the OP command and the
+/// panel/console `unregister` shortcut; the account and its same-IP auto-login
+/// entry are removed atomically.
+fn remove_account(
+    auth: &Mutex<AuthState>,
+    host: &mut dyn ServerHost,
+    target: &str,
+) -> Result<String, String> {
+    let mut state = lock(auth);
+    ensure_accounts(host, &mut state);
+    if let Some(error) = &state.load_error {
+        return Err(error.clone());
+    }
+    let Some(mut next) = state.accounts.clone() else {
+        return Err("账号数据不可用 / Account data is unavailable".to_string());
+    };
+    let key = normalize_name(target);
+    let Some(account) = next.accounts.remove(&key) else {
+        return Err(format!("未找到账号 / Account not found: {target}"));
+    };
+    next.auto_login_ips.remove(&key);
+    save_accounts(host, &next)?;
+    state.accounts = Some(next);
+    Ok(account.username)
+}
+
+fn handle_unregister(
+    auth: &Mutex<AuthState>,
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+    args: &[&str],
+    permission: u8,
+) {
+    if permission < 2 {
+        tell(player, host, "只有 OP 可以取消玩家注册。 / Only OPs can unregister players.");
+        return;
+    }
+    if args.len() != 1 {
+        tell(player, host, "用法：/unregister <玩家> / Usage: /unregister <player>");
+        return;
+    }
+    match remove_account(auth, host, args[0]) {
+        Ok(name) => send(player, host, &format!("✅ 已取消注册 / Unregistered: {name}")),
+        Err(error) => tell(player, host, &format!("❌ {error}")),
+    }
+}
+
+/// Panel console shortcut: `unregister <player>` and `delaccount <player>`.
+/// Console/RCON runs at permission 4; the normal player command path cannot be
+/// used from the panel because it is not a player command.
+pub fn console_command(
+    auth: &Mutex<AuthState>,
+    host: &mut dyn ServerHost,
+    event: &mut mod_api::ConsoleCommandEvent<'_>,
+) -> Flow {
+    let line = event.line.trim();
+    let mut parts = line.split_whitespace();
+    let root = parts.next().unwrap_or("");
+    if !matches!(root, "unregister" | "delaccount") {
+        return Flow::Continue;
+    }
+    event.cancelled = true;
+    let args: Vec<&str> = parts.collect();
+    if args.len() != 1 {
+        log::warn!("[accounts] 用法 / usage: {root} <player>");
+        return Flow::Cancel;
+    }
+    match remove_account(auth, host, args[0]) {
+        Ok(name) => log::info!("[accounts] 已取消注册 / unregistered: {name}"),
+        Err(error) => log::warn!("[accounts] {error}"),
+    }
+    Flow::Cancel
+}
+
 pub fn register_commands(event: &mut mod_api::RegisterCommandsEvent<'_>) {
     event.commands.extend([
         Command::new("login <password:word>"),
@@ -1307,6 +1396,8 @@ pub fn register_commands(event: &mut mod_api::RegisterCommandsEvent<'_>) {
         Command::new("c <code:word>"),
         Command::new("cp <old:word> <new:word>"),
         Command::new("changepassword <old:word> <new:word>"),
+        Command::op("unregister <player:word>", 2),
+        Command::op("delaccount <player:word>", 2),
     ]);
 }
 
@@ -1329,32 +1420,32 @@ fn tell(player: PlayerRef, host: &mut dyn ServerHost, message: &str) {
     actionbar(player, host, style_line(message));
 }
 
-fn step_prompt(phase: &Phase) -> Option<Text> {
-    match phase {
-        Phase::CaptchaPending { next } => match next {
-            CaptchaNext::Login => Some(theme::t(
-                "步骤 1/2 · 验证码 / Step 1/2 · Captcha: 看地图第9格 / Map slot 9 · /c <code>",
-                theme::GOLD,
-                true,
-            )),
-            CaptchaNext::Register => Some(theme::t(
-                "步骤 1/2 · 验证码 / Step 1/2 · Captcha: 看地图第9格 / Map slot 9 · /c <code>",
-                theme::GOLD,
-                true,
-            )),
-        },
-        Phase::LoginPending => Some(theme::t(
-            "步骤 2/2 · 登录 / Step 2/2 · Login: /login <密码/password> · 换名请换游戏名 / change name to register",
-            theme::CYAN,
-            true,
-        )),
-        Phase::RegisterPending => Some(theme::t(
-            "步骤 2/2 · 注册 / Step 2/2 · Register: /reg <密码/password>",
-            theme::ORANGE,
-            true,
-        )),
-        Phase::Authenticated => None,
-    }
+fn step_prompt(phase: &Phase, english: bool) -> Option<Text> {
+    let text = match phase {
+        Phase::CaptchaPending { .. } => {
+            if english {
+                "Step 1/2 · Captcha: look at map slot 9 · /c <code>"
+            } else {
+                "步骤 1/2 · 验证码：看第9格地图 · /c <字符>"
+            }
+        }
+        Phase::LoginPending => {
+            if english {
+                "Step 2/2 · Login: /login <password> · change name to register"
+            } else {
+                "步骤 2/2 · 登录：/login <密码> · 换名请换游戏名"
+            }
+        }
+        Phase::RegisterPending => {
+            if english {
+                "Step 2/2 · Register: /reg <password>"
+            } else {
+                "步骤 2/2 · 注册：/reg <密码>"
+            }
+        }
+        Phase::Authenticated => return None,
+    };
+    Some(theme::t(text, theme::GOLD, true))
 }
 
 fn handle_login(
@@ -1508,8 +1599,10 @@ fn handle_login(
     grant_flight(host, player, saved_abilities);
     crate::menu::give_clock(host, player);
     announce_join(host, player);
-    let mut msg = theme::t("✅ 登录成功 / Logged in · ", theme::GREEN, true)
-        .append(theme::t(format!("欢迎回来 / Welcome back, {name}"), theme::PINK, true));
+    let mut msg = theme::t(format!("✅ 登录成功 · 欢迎回来，{name}"), theme::GREEN, true);
+    msg = msg
+        .append(Text::literal("\n"))
+        .append(theme::t(format!("✅ Logged in · Welcome back, {name}"), theme::CYAN, true));
     msg = msg.append(Text::literal("\n")).append(theme::footer());
     send_styled(player, host, msg);
 }
@@ -1666,8 +1759,10 @@ fn handle_register(
     grant_flight(host, player, saved_abilities);
     crate::menu::give_clock(host, player);
     announce_join(host, player);
-    let mut msg = theme::t("✅ 注册成功 / Registered · ", theme::GREEN, true)
-        .append(theme::t("欢迎加入花式生存！ / Welcome to Fancy Survival!", theme::PINK, true));
+    let mut msg = theme::t("✅ 注册成功 · 欢迎加入花式生存！", theme::GREEN, true);
+    msg = msg
+        .append(Text::literal("\n"))
+        .append(theme::t("✅ Registered · Welcome to Fancy Survival!", theme::CYAN, true));
     msg = msg.append(Text::literal("\n")).append(theme::t(
         "下次登录 / Next login: /login <密码/password> 或 /l",
         theme::CYAN,
@@ -1868,6 +1963,9 @@ pub fn registered_player_command(
             }
         }
         "cp" | "changepassword" => handle_change_password(auth, host, event.player, &args),
+        "unregister" | "delaccount" => {
+            handle_unregister(auth, host, event.player, &args, event.permission)
+        }
         _ => {}
     }
     event.cancelled = true;
@@ -1978,20 +2076,28 @@ mod tests {
 
     #[test]
     fn login_step_prompts_distinguish_registered_and_new_accounts() {
-        let login = step_prompt(&Phase::LoginPending).expect("login prompt").plain();
+        let login = step_prompt(&Phase::LoginPending, false).expect("login prompt").plain();
         assert!(login.contains("登录"), "{login}");
         assert!(login.contains("/login"), "{login}");
         assert!(login.contains("换名"), "{login}");
-        let register = step_prompt(&Phase::RegisterPending).expect("register prompt").plain();
+        let login_en = step_prompt(&Phase::LoginPending, true).expect("login prompt").plain();
+        assert!(login_en.contains("Login"), "{login_en}");
+        assert!(login_en.contains("/login"), "{login_en}");
+        let register = step_prompt(&Phase::RegisterPending, false).expect("register prompt").plain();
         assert!(register.contains("注册"), "{register}");
         assert!(register.contains("/reg"), "{register}");
         let captcha_login = step_prompt(&Phase::CaptchaPending {
             next: CaptchaNext::Login,
-        })
+        }, false)
         .expect("captcha prompt")
         .plain();
         assert!(captcha_login.contains("验证码"), "{captcha_login}");
         assert!(captcha_login.contains("/c"), "{captcha_login}");
+        let captcha_en = step_prompt(&Phase::CaptchaPending {
+            next: CaptchaNext::Login,
+        }, true).expect("captcha prompt").plain();
+        assert!(captcha_en.contains("Captcha"), "{captcha_en}");
+        assert!(captcha_en.contains("/c"), "{captcha_en}");
     }
 
     #[test]

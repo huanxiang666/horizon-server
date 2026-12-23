@@ -320,6 +320,30 @@ impl Hooks for ServerBundle {
     ) -> Flow {
         protection::farmland_trample(context, event)
     }
+
+    fn sign_changed(
+        &self,
+        host: &mut dyn ServerHost,
+        event: &mut mod_api::SignChangedEvent<'_>,
+    ) -> Flow {
+        protection::sign_changed(host, event)
+    }
+
+    fn console_command(
+        &self,
+        host: &mut dyn ServerHost,
+        event: &mut mod_api::ConsoleCommandEvent<'_>,
+    ) -> Flow {
+        auth::console_command(&self.auth, host, event)
+    }
+
+    fn living_destroy_block(
+        &self,
+        host: &mut dyn ServerHost,
+        event: &mut mod_api::LivingDestroyBlockEvent<'_>,
+    ) -> Flow {
+        protection::living_destroy_block(host, event)
+    }
 }
 
 #[cfg(test)]

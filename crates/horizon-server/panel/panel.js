@@ -449,6 +449,7 @@ function kind(line) {
   if (line.startsWith("> ")) return "you";
   if (/\/(ERROR|FATAL)\]/.test(line)) return "error";
   if (/\/WARN\]/.test(line)) return "warn";
+  if (/\]: System chat:/.test(line)) return "chat";
   if (/\]: (<[^>]+>|\[[^\]]+\] )/.test(line) && !/\[Supervisor\//.test(line)) return "chat";
   if (/\[Supervisor\//.test(line)) return "sup";
   return "";
@@ -679,11 +680,9 @@ function setUp() {
   // Console.
   $("log").addEventListener("scroll", () => scrollLog(false));
   $("jump").addEventListener("click", () => scrollLog(true));
-  $("command-form").addEventListener("submit", async (event) => {
-    event.preventDefault();
-    const line = $("command").value.trim().replace(/^\//, "");
+  async function runConsoleCommand(line) {
+    line = line.trim().replace(/^\//, "");
     if (!line) return;
-    $("command").value = "";
     history.push(line);
     historyAt = history.length;
     appendLog([`> ${line}`]);
@@ -695,6 +694,35 @@ function setUp() {
     } catch (e) {
       toast(e.message, true);
     }
+  }
+
+  $("command-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const line = $("command").value.trim();
+    $("command").value = "";
+    await runConsoleCommand(line);
+  });
+
+  const quickCommands = {
+    unregister: { build: (name) => `unregister ${name}` },
+    kick: { build: (name) => `kick ${name}` },
+    ban: { build: (name, reason) => `ban ${name}${reason ? ` ${reason}` : ""}`, reason: true },
+    pardon: { build: (name) => `pardon ${name}` },
+    op: { build: (name) => `op ${name}` },
+    deop: { build: (name) => `deop ${name}` },
+  };
+  $("quick-actions").addEventListener("click", async (event) => {
+    const button = event.target.closest("button[data-quick]");
+    if (!button) return;
+    const spec = quickCommands[button.dataset.quick];
+    if (!spec) return;
+    const name = window.prompt(`${button.textContent.trim()}: 玩家名 / Player name`);
+    if (!name || !name.trim()) return;
+    let reason = "";
+    if (spec.reason) {
+      reason = window.prompt("原因 / Reason (optional)") || "";
+    }
+    await runConsoleCommand(spec.build(name.trim(), reason.trim()));
   });
   $("command").addEventListener("keydown", (event) => {
     if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
