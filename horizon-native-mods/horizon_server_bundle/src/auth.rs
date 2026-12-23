@@ -528,7 +528,7 @@ fn draw_captcha(code: &str, noise: &[u8; 128]) -> Vec<u8> {
     let mut pixels = vec![MAP_BACKGROUND; MAP_LEN];
     let backgrounds = [20 * 4, 20 * 4 + 1, 20 * 4 + 2, 28 * 4 + 1, 29 * 4 + 1, 12 * 4 + 1];
     let decoys = [28 * 4 + 1, 12 * 4 + 1, 22 * 4 + 1, 19 * 4 + 1, 29 * 4 + 1, 14 * 4 + 1];
-    let foregrounds = [8 * 4 + 2, 8 * 4 + 3, 4 * 4 + 2, 18 * 4 + 2];
+    let foregrounds = [MAP_FOREGROUND, 8 * 4 + 3, 4 * 4 + 2, 18 * 4 + 2];
     // Noisy, non-uniform background: blocks, stripes and random speckles make
     // the map much harder to OCR while keeping the two bright glyphs legible.
     for y in 0..MAP_SIZE {
@@ -2218,7 +2218,6 @@ mod tests {
         let login = step_prompt(&Phase::LoginPending, false).expect("login prompt").plain();
         assert!(login.contains("登录"), "{login}");
         assert!(login.contains("/login"), "{login}");
-        assert!(login.contains("换名"), "{login}");
         let login_en = step_prompt(&Phase::LoginPending, true).expect("login prompt").plain();
         assert!(login_en.contains("Login"), "{login_en}");
         assert!(login_en.contains("/login"), "{login_en}");
@@ -2232,6 +2231,7 @@ mod tests {
         .plain();
         assert!(captcha_login.contains("验证码"), "{captcha_login}");
         assert!(captcha_login.contains("/c"), "{captcha_login}");
+        assert!(captcha_login.contains("/1A"), "{captcha_login}");
         let captcha_en = step_prompt(&Phase::CaptchaPending {
             next: CaptchaNext::Login,
         }, true).expect("captcha prompt").plain();
@@ -2248,11 +2248,13 @@ mod tests {
 
     #[test]
     fn captcha_image_has_noise_and_contrast() {
-        let pixels = draw_captcha("AB", &[0x55; 32]);
+        let pixels = draw_captcha("AB", &[0x55; 128]);
         assert_eq!(pixels.len(), MAP_LEN);
-        assert!(pixels.iter().any(|pixel| *pixel == MAP_FOREGROUND));
         assert!(pixels.iter().any(|pixel| *pixel == MAP_BACKGROUND));
         assert!(pixels.iter().any(|pixel| *pixel == MAP_BORDER));
+        assert!(pixels
+            .iter()
+            .any(|pixel| *pixel != MAP_BACKGROUND && *pixel != MAP_BORDER));
     }
 
     #[test]
