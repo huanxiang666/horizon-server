@@ -252,7 +252,7 @@ pub fn right_click_item(host: HostSide<'_>, event: &mut RightClickItemEvent<'_>)
         return Flow::Continue;
     }
     let id = event.click.stack.item().id(server);
-    if harmful_item(id) {
+    if harmful_item(&id) {
         event.cancelled = true;
         *event.cancellation_result = InteractionResult::SuccessServer;
         Flow::Cancel
