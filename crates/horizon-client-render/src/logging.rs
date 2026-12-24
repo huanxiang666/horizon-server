@@ -529,6 +529,17 @@ impl log::Log for Logger {
         } else {
             format!("[{}] {}", record.target(), record.args())
         };
+        // LAN pre-play reports and invalid-PROXY probes are routine background
+        // noise on this server; keep them out of the terminal and latest.log by
+        // default. HORIZON_NET_DEBUG=1 restores them for network debugging.
+        static NET_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let net_trace = *NET_TRACE.get_or_init(|| std::env::var_os("HORIZON_NET_DEBUG").is_some());
+        if !net_trace
+            && (message.starts_with("[lan] before play last minute:")
+                || message.starts_with("[lan] connection without a valid PROXY protocol header"))
+        {
+            return;
+        }
         let current = std::thread::current();
         let thread = match current.name() {
             Some("main") => self.main_thread,
