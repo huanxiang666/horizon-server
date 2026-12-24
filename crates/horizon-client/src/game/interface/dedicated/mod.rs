@@ -1215,6 +1215,16 @@ pub(super) fn log(level: &str, message: &str) {
 
 /// A line from another of vanilla's threads (the login's User Authenticator).
 fn log_from(thread: &str, level: &str, message: &str) {
+    // Routine LAN pre-play reports and invalid-PROXY probes are background
+    // noise; suppress them before both the file and stdout writes.
+    static NET_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let net_trace = *NET_TRACE.get_or_init(|| std::env::var_os("HORIZON_NET_DEBUG").is_some());
+    if !net_trace
+        && (message.starts_with("[lan] before play last minute:")
+            || message.starts_with("[lan] connection without a valid PROXY protocol header"))
+    {
+        return;
+    }
     let file_level = match level {
         "WARN" => ::log::Level::Warn,
         "ERROR" => ::log::Level::Error,
