@@ -8,7 +8,7 @@ use mod_api::{
     ExplosionDetonateEvent, ExplosionStartEvent, Flow, Holder, HostSide, InteractionResult,
     LevelDimension, LevelHost, LevelRandomHost, LivingIncomingDamageEvent, MenuClickedEvent,
     MenuClosedEvent, MenuReplace, PlayerRef, RegisteredPlayerCommandEvent, RightClickBlockEvent,
-    ServerHost, ServerTickEvent, ServerTickPhase, Text, UseItemOnBlockEvent,
+    RightClickItemEvent, ServerHost, ServerTickEvent, ServerTickPhase, Text, UseItemOnBlockEvent,
 };
 use mod_api::text::TextStyle;
 use serde::{Deserialize, Serialize};
@@ -1062,6 +1062,66 @@ pub fn use_item_on_block(
 
 /// PvP inside a claim follows the owner's toggle. The damage hook carries no
 /// dimension, so this is coordinate based like the city PvP check.
+fn harmful_item(id: &str) -> bool {
+    id == "minecraft:bucket"
+        || id.ends_with("_bucket")
+        || matches!(
+            id,
+            "minecraft:flint_and_steel" | "minecraft:fire_charge"
+        )
+}
+
+/// Same item-use path for claims: a visitor standing inside a protected claim
+/// cannot use buckets, lava buckets, fish buckets, flint and steel or fire
+/// charges there.
+pub fn right_click_item(
+    state: &Mutex<ClaimState>,
+    host: HostSide<'_>,
+    event: &mut RightClickItemEvent<'_>,
+) -> Flow {
+    let HostSide::Server(server) = host else {
+        return Flow::Continue;
+    };
+    let Some(player) = server.player(event.click.player) else {
+        return Flow::Continue;
+    };
+    let name = player.name(server).unwrap_or_default();
+    let dimension = dimension_name(event.click.dimension);
+    let claim = {
+        let mut state = lock(state);
+        ensure(&mut state, server);
+        state.file.as_ref().and_then(|file| {
+            current_claim(
+                file,
+                dimension,
+                f64::from(event.click.pos[0]),
+                f64::from(event.click.pos[2]),
+            )
+            .cloned()
+        })
+    };
+    let Some(claim) = claim else {
+        return Flow::Continue;
+    };
+    if !claim.block_protection
+        || claim.is_owner(&name)
+        || claim.is_member(&name)
+        || player
+            .permission_level(server)
+            .is_some_and(|level| level >= 2)
+    {
+        return Flow::Continue;
+    }
+    let id = event.click.stack.item().id(server);
+    if harmful_item(id) {
+        event.cancelled = true;
+        *event.cancellation_result = InteractionResult::SuccessServer;
+        Flow::Cancel
+    } else {
+        Flow::Continue
+    }
+}
+
 pub fn living_incoming_damage(
     state: &Mutex<ClaimState>,
     level: &mut dyn LevelRandomHost,

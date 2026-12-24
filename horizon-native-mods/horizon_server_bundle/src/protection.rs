@@ -9,8 +9,8 @@ use mod_api::{
     BlockSpreadEvent, BreakBlockEvent, EntityPlaceEvent, ExplosionDetonateEvent,
     ExplosionStartEvent, FarmlandTrampleEvent, Flow, Holder, HostSide, InteractionResult,
     LevelDimension, LevelHost, LevelRandomHost, LivingDestroyBlockEvent,
-    LivingIncomingDamageEvent, LoopContext, ServerHost, ServerTickEvent, ServerTickPhase,
-    SignChangedEvent, Text, UseItemOnBlockEvent,
+    LivingIncomingDamageEvent, LoopContext, RightClickItemEvent, ServerHost, ServerTickEvent,
+    ServerTickPhase, SignChangedEvent, Text, UseItemOnBlockEvent,
 };
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
@@ -215,6 +215,46 @@ pub fn block_spread(_level: &dyn LevelHost, event: &mut BlockSpreadEvent<'_>) ->
     }
     if in_protected(event.to.x, event.to.y, event.to.z) {
         event.cancelled = true;
+        Flow::Cancel
+    } else {
+        Flow::Continue
+    }
+}
+
+fn harmful_item(id: &str) -> bool {
+    id == "minecraft:bucket"
+        || id.ends_with("_bucket")
+        || matches!(
+            id,
+            "minecraft:flint_and_steel" | "minecraft:fire_charge"
+        )
+}
+
+/// Buckets and fire tools use `Item.use`, not the block-use path. Cancel them
+/// when the player stands inside a protected city so water/lava/fish buckets
+/// cannot be placed there.
+pub fn right_click_item(host: HostSide<'_>, event: &mut RightClickItemEvent<'_>) -> Flow {
+    let HostSide::Server(server) = host else {
+        return Flow::Continue;
+    };
+    if event.click.dimension != LevelDimension::Overworld
+        || !in_protected(event.click.pos[0], event.click.pos[1], event.click.pos[2])
+    {
+        return Flow::Continue;
+    }
+    let Some(player) = server.player(event.click.player) else {
+        return Flow::Continue;
+    };
+    if player
+        .permission_level(server)
+        .is_some_and(|level| level >= 2)
+    {
+        return Flow::Continue;
+    }
+    let id = event.click.stack.item().id(server);
+    if harmful_item(id) {
+        event.cancelled = true;
+        *event.cancellation_result = InteractionResult::SuccessServer;
         Flow::Cancel
     } else {
         Flow::Continue

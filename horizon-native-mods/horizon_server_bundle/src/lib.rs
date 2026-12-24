@@ -233,9 +233,17 @@ impl Hooks for ServerBundle {
 
     fn right_click_item(
         &self,
-        host: HostSide<'_>,
+        mut host: HostSide<'_>,
         event: &mut RightClickItemEvent<'_>,
     ) -> Flow {
+        let flow = protection::right_click_item(host.reborrow(), event);
+        if matches!(flow, Flow::Cancel) {
+            return flow;
+        }
+        let flow = claims::right_click_item(&self.claims, host.reborrow(), event);
+        if matches!(flow, Flow::Cancel) {
+            return flow;
+        }
         menu::right_click_item(&self.menu, &self.auth, host, event)
     }
 
