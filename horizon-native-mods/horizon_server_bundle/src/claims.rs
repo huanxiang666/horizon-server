@@ -1168,6 +1168,10 @@ fn dimension_name(dimension: LevelDimension) -> &'static str {
 /// Fluid and fire cannot spread into a claim while block protection is on.
 pub fn block_spread(state: &Mutex<ClaimState>, _level: &dyn LevelHost, event: &mut BlockSpreadEvent<'_>) -> Flow {
     let dimension = dimension_name(event.dimension);
+    let from_x = f64::from(event.from.x);
+    let from_z = f64::from(event.from.z);
+    let to_x = f64::from(event.to.x);
+    let to_z = f64::from(event.to.z);
     let protected = {
         let state = lock(state);
         state.file.as_ref().is_some_and(|file| {
@@ -1175,7 +1179,10 @@ pub fn block_spread(state: &Mutex<ClaimState>, _level: &dyn LevelHost, event: &m
                 claim.dimension == dimension
                     && claim.expires_at > now()
                     && claim.block_protection
-                    && claim.contains(f64::from(event.to.x), f64::from(event.to.z))
+                    && claim.contains(to_x, to_z)
+                    // A claim owner or member may spread their own fluid/fire
+                    // inside the claim; only outside-to-inside spread is blocked.
+                    && !claim.contains(from_x, from_z)
             })
         })
     };
