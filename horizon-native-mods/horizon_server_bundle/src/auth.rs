@@ -651,7 +651,7 @@ fn draw_captcha(code: &str, noise: &[u8; 128]) -> Vec<u8> {
     // Fine interference over the glyphs: thin dashed lines and sparse dots.
     for _ in 0..24 {
         let value = next();
-        let color = backgrounds[(value as usize >> 6) % backgrounds.len()];
+        let _color = backgrounds[(value as usize >> 6) % backgrounds.len()];
         let x0 = 4 + (value as usize >> 10) % (MAP_SIZE - 8);
         let y0 = 4 + (value as usize >> 16) % (MAP_SIZE - 8);
         let len = 10 + ((value as usize >> 22) % 36);

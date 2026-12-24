@@ -20,7 +20,6 @@ const SHOP_LIFETIME: u64 = 30 * 86_400;
 const ACTIVITY_LIMIT: usize = 20;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[derive(Clone, Debug, Serialize, Deserialize)]
 struct SaleRecord {
     buyer: String,
     price: i64,

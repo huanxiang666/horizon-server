@@ -195,10 +195,10 @@ pub fn use_item_on_block(host: &mut HostSide<'_>, event: &mut UseItemOnBlockEven
     let Some(stack) = event.click.stack else {
         return Flow::Continue;
     };
-    let id = stack.item().id(server);
+    let id = stack.item().id(*server);
     let harmful = id == "minecraft:bucket"
         || id.ends_with("_bucket")
-        || matches!(id, "minecraft:flint_and_steel" | "minecraft:fire_charge");
+        || matches!(id.as_str(), "minecraft:flint_and_steel" | "minecraft:fire_charge");
     if !harmful {
         return Flow::Continue;
     }
@@ -213,7 +213,7 @@ pub fn block_spread(_level: &dyn LevelHost, event: &mut BlockSpreadEvent<'_>) ->
     if event.dimension != LevelDimension::Overworld {
         return Flow::Continue;
     }
-    if in_protected(event.to[0], event.to[1], event.to[2]) {
+    if in_protected(event.to.x, event.to.y, event.to.z) {
         event.cancelled = true;
         Flow::Cancel
     } else {

@@ -1050,7 +1050,7 @@ pub fn use_item_on_block(
     let id = stack.item().id(server);
     if id == "minecraft:bucket"
         || id.ends_with("_bucket")
-        || matches!(id, "minecraft:flint_and_steel" | "minecraft:fire_charge")
+        || matches!(id.as_str(), "minecraft:flint_and_steel" | "minecraft:fire_charge")
     {
         event.cancelled = true;
         *event.cancellation_result = InteractionResult::SuccessServer;
@@ -1096,7 +1096,7 @@ pub fn living_incoming_damage(
     }
 }
 
-fn dimension_name(dimension: LevelDimension) -> &str {
+fn dimension_name(dimension: LevelDimension) -> &'static str {
     match dimension {
         LevelDimension::Overworld => "minecraft:overworld",
         LevelDimension::Nether => "minecraft:the_nether",
@@ -1115,7 +1115,7 @@ pub fn block_spread(state: &Mutex<ClaimState>, _level: &dyn LevelHost, event: &m
                 claim.dimension == dimension
                     && claim.expires_at > now()
                     && claim.block_protection
-                    && claim.contains(f64::from(event.to[0]), f64::from(event.to[2]))
+                    && claim.contains(f64::from(event.to.x), f64::from(event.to.z))
             })
         })
     };
