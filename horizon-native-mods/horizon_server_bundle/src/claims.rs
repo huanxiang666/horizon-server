@@ -4,9 +4,11 @@
 
 use crate::auth::{self, AuthState};
 use mod_api::{
-    BreakBlockEvent, Command, ConfigFileError, ConfigPath, EntityPlaceEvent, ExplosionDetonateEvent,
-    ExplosionStartEvent, Flow, MenuClickedEvent, MenuClosedEvent, MenuReplace, PlayerRef,
-    RegisteredPlayerCommandEvent, ServerHost, ServerTickEvent, ServerTickPhase, Text,
+    BlockSpreadEvent, BreakBlockEvent, Command, ConfigFileError, ConfigPath, EntityPlaceEvent,
+    ExplosionDetonateEvent, ExplosionStartEvent, Flow, Holder, HostSide, InteractionResult,
+    LevelDimension, LevelHost, LevelRandomHost, LivingIncomingDamageEvent, MenuClickedEvent,
+    MenuClosedEvent, MenuReplace, PlayerRef, RegisteredPlayerCommandEvent, RightClickBlockEvent,
+    ServerHost, ServerTickEvent, ServerTickPhase, Text, UseItemOnBlockEvent,
 };
 use mod_api::text::TextStyle;
 use serde::{Deserialize, Serialize};
@@ -17,6 +19,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const CLAIM_FILE: &str = "claims.json";
 const CLAIM_TIME: u64 = 30 * 86_400;
 const CLAIM_HALF: f64 = 25.0;
+const CLAIM_NAME_MAX: usize = 16;
+
+fn default_true() -> bool {
+    true
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Claim {
@@ -32,6 +39,18 @@ struct Claim {
     expires_at: u64,
     #[serde(default)]
     members: Vec<String>,
+    #[serde(default)]
+    name: String,
+    #[serde(default = "default_true")]
+    block_protection: bool,
+    #[serde(default = "default_true")]
+    container_protection: bool,
+    #[serde(default = "default_true")]
+    explosion_protection: bool,
+    #[serde(default)]
+    pvp: bool,
+    #[serde(default = "default_true")]
+    actionbar: bool,
 }
 
 impl Claim {
@@ -50,6 +69,14 @@ impl Claim {
         self.members
             .iter()
             .any(|member| member.eq_ignore_ascii_case(name))
+    }
+
+    fn label(&self) -> String {
+        if self.name.is_empty() {
+            format!("#{}", self.id)
+        } else {
+            format!("{} (#{})", self.name, self.id)
+        }
     }
 }
 
@@ -180,11 +207,16 @@ fn tell(player: PlayerRef, host: &mut dyn ServerHost, message: impl Into<String>
     }
 }
 
-fn current_claim<'a>(file: &'a ClaimsFile, x: f64, z: f64) -> Option<&'a Claim> {
+fn current_claim<'a>(
+    file: &'a ClaimsFile,
+    dimension: &str,
+    x: f64,
+    z: f64,
+) -> Option<&'a Claim> {
     let current = now();
-    file.claims
-        .iter()
-        .find(|claim| claim.expires_at > current && claim.contains(x, z))
+    file.claims.iter().find(|claim| {
+        claim.expires_at > current && claim.dimension == dimension && claim.contains(x, z)
+    })
 }
 
 fn position(player: PlayerRef, host: &dyn ServerHost) -> Option<[f64; 3]> {
@@ -272,6 +304,12 @@ fn create_or_renew(state: &Mutex<ClaimState>, host: &mut dyn ServerHost, player:
         max_z: min_z + 49,
         expires_at: expires,
         members: Vec::new(),
+        name: String::new(),
+        block_protection: true,
+        container_protection: true,
+        explosion_protection: true,
+        pvp: false,
+        actionbar: true,
     };
     file.next_id += 1;
     let id = claim.id;
@@ -464,8 +502,8 @@ fn info(state: &Mutex<ClaimState>, host: &mut dyn ServerHost, player: PlayerRef)
                 player,
                 host,
                 format!(
-                    "领地 #{}：X {}..{} Z {}..{}，{}，同伙：{}",
-                    claim.id,
+                    "领地 {}：X {}..{} Z {}..{}，{}，同伙：{}；方块{} 容器{} 爆炸{} PvP{} Actionbar{}",
+                    claim.label(),
                     claim.min_x,
                     claim.max_x,
                     claim.min_z,
@@ -475,7 +513,12 @@ fn info(state: &Mutex<ClaimState>, host: &mut dyn ServerHost, player: PlayerRef)
                         "无".to_string()
                     } else {
                         claim.members.join("、")
-                    }
+                    },
+                    if claim.block_protection { "开" } else { "关" },
+                    if claim.container_protection { "开" } else { "关" },
+                    if claim.explosion_protection { "开" } else { "关" },
+                    if claim.pvp { "开" } else { "关" },
+                    if claim.actionbar { "开" } else { "关" },
                 ),
             );
         }
@@ -502,6 +545,132 @@ fn delete(state: &Mutex<ClaimState>, host: &mut dyn ServerHost, player: PlayerRe
         return;
     }
     tell(player, host, "领地已删除。");
+}
+
+fn toggle_setting(
+    state: &Mutex<ClaimState>,
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+    args: &[&str],
+) {
+    let name = player.name(host).unwrap_or_default();
+    let mut state = lock(state);
+    ensure(&mut state, host);
+    let Some(file) = state.file.as_mut() else {
+        tell(player, host, "领地数据未加载。");
+        return;
+    };
+    let Some(claim) = file
+        .claims
+        .iter_mut()
+        .find(|claim| claim.is_owner(&name) && claim.expires_at > now())
+    else {
+        tell(player, host, "你还没有有效领地，请先 /claim 圈地。");
+        return;
+    };
+    let Some(kind) = args.first().map(|value| value.to_ascii_lowercase()) else {
+        tell(
+            player,
+            host,
+            format!(
+                "方块保护{} · 容器保护{} · 爆炸保护{} · PvP{} · Actionbar{}",
+                if claim.block_protection { "开" } else { "关" },
+                if claim.container_protection { "开" } else { "关" },
+                if claim.explosion_protection { "开" } else { "关" },
+                if claim.pvp { "开" } else { "关" },
+                if claim.actionbar { "开" } else { "关" },
+            ),
+        );
+        return;
+    };
+    let current = match kind.as_str() {
+        "block" | "方块" => claim.block_protection,
+        "container" | "容器" => claim.container_protection,
+        "explosion" | "爆炸" => claim.explosion_protection,
+        "pvp" => claim.pvp,
+        "actionbar" | "提示" => claim.actionbar,
+        _ => {
+            tell(
+                player,
+                host,
+                "用法：/claim toggle <block|container|explosion|pvp|actionbar> [on|off]",
+            );
+            return;
+        }
+    };
+    let explicit = args.get(1).and_then(|value| match value.to_ascii_lowercase().as_str() {
+        "on" | "true" | "1" | "开" | "开启" => Some(true),
+        "off" | "false" | "0" | "关" | "关闭" => Some(false),
+        _ => None,
+    });
+    if args.get(1).is_some() && explicit.is_none() {
+        tell(player, host, "开关值只能是 on / off。");
+        return;
+    }
+    let value = explicit.unwrap_or(!current);
+    match kind.as_str() {
+        "block" | "方块" => claim.block_protection = value,
+        "container" | "容器" => claim.container_protection = value,
+        "explosion" | "爆炸" => claim.explosion_protection = value,
+        "pvp" => claim.pvp = value,
+        "actionbar" | "提示" => claim.actionbar = value,
+        _ => unreachable!(),
+    }
+    let label = claim.label();
+    if let Err(error) = save(&mut state, host) {
+        tell(player, host, error);
+        return;
+    }
+    tell(
+        player,
+        host,
+        format!(
+            "领地 {} 的 {} 已{}。",
+            label,
+            kind,
+            if value { "开启" } else { "关闭" }
+        ),
+    );
+}
+
+fn rename_claim(
+    state: &Mutex<ClaimState>,
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+    args: &[&str],
+) {
+    let name = player.name(host).unwrap_or_default();
+    let raw = args.join(" ");
+    let cleaned = raw.replace('§', "").trim().to_string();
+    if cleaned.chars().count() > CLAIM_NAME_MAX {
+        tell(player, host, format!("领地名字最多 {CLAIM_NAME_MAX} 个字符。"));
+        return;
+    }
+    let mut state = lock(state);
+    ensure(&mut state, host);
+    let Some(file) = state.file.as_mut() else {
+        tell(player, host, "领地数据未加载。");
+        return;
+    };
+    let Some(claim) = file
+        .claims
+        .iter_mut()
+        .find(|claim| claim.is_owner(&name) && claim.expires_at > now())
+    else {
+        tell(player, host, "你还没有有效领地，请先 /claim 圈地。");
+        return;
+    };
+    claim.name = cleaned.clone();
+    let label = claim.label();
+    if let Err(error) = save(&mut state, host) {
+        tell(player, host, error);
+        return;
+    }
+    if cleaned.is_empty() {
+        tell(player, host, format!("已清除领地名字，当前为 {label}。"));
+    } else {
+        tell(player, host, format!("领地名字已设为 {label}。"));
+    }
 }
 
 pub fn register_commands(event: &mut mod_api::RegisterCommandsEvent<'_>) {
@@ -535,10 +704,12 @@ pub fn registered_player_command(
         Some("home") | Some("tp") => home(state, host, player),
         Some("info") => info(state, host, player),
         Some("delete") | Some("del") => delete(state, host, player),
+        Some("toggle") => toggle_setting(state, host, player, &parts[2..]),
+        Some("name") | Some("rename") => rename_claim(state, host, player, &parts[2..]),
         _ => tell(
             player,
             host,
-            "用法：/claim | /claim add <玩家> | /claim remove <玩家> | /claim home | /claim info | /claim delete",
+            "用法：/claim | /claim add <玩家> | /claim remove <玩家> | /claim home | /claim info | /claim delete | /claim name <名字> | /claim toggle <block|container|explosion|pvp|actionbar> [on|off]",
         ),
     }
     Flow::Cancel
@@ -730,10 +901,10 @@ fn can_edit(
     let Some(file) = state.file.as_ref() else {
         return true;
     };
-    let Some(claim) = current_claim(file, f64::from(x), f64::from(z)) else {
+    let Some(claim) = current_claim(file, &dimension, f64::from(x), f64::from(z)) else {
         return true;
     };
-    if claim.dimension != dimension {
+    if !claim.block_protection {
         return true;
     }
     if claim.is_owner(&name) || claim.is_member(&name) {
@@ -742,6 +913,218 @@ fn can_edit(
     player
         .permission_level(host)
         .is_some_and(|level| level >= 2)
+}
+
+fn is_container_block(id: &str) -> bool {
+    let name = id.strip_prefix("minecraft:").unwrap_or(id);
+    matches!(
+        name,
+        "chest"
+            | "trapped_chest"
+            | "barrel"
+            | "furnace"
+            | "blast_furnace"
+            | "smoker"
+            | "brewing_stand"
+            | "hopper"
+            | "dispenser"
+            | "dropper"
+            | "crafter"
+            | "chiseled_bookshelf"
+            | "lectern"
+            | "decorated_pot"
+    ) || name.ends_with("shulker_box")
+}
+
+fn block_id_at(
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+    pos: [i32; 3],
+) -> Option<String> {
+    let level = player.level(host)?;
+    let key = level.block(host, pos)?;
+    Some(key.id(host))
+}
+
+/// Other players cannot open containers inside a claim unless it is their own
+/// claim, they are a member, they are an operator, or the owner turned
+/// container protection off.
+pub fn right_click_block(
+    state: &Mutex<ClaimState>,
+    host: HostSide<'_>,
+    event: &mut RightClickBlockEvent<'_>,
+) -> Flow {
+    let HostSide::Server(server) = host else {
+        return Flow::Continue;
+    };
+    let Some(player) = server.player(event.click.player) else {
+        return Flow::Continue;
+    };
+    let name = player.name(server).unwrap_or_default();
+    let dimension = player
+        .dimension(server)
+        .map(|value| value.to_string())
+        .unwrap_or_default();
+    let claim = {
+        let mut state = lock(state);
+        ensure(&mut state, server);
+        state.file.as_ref().and_then(|file| {
+            current_claim(
+                file,
+                &dimension,
+                f64::from(event.click.pos[0]),
+                f64::from(event.click.pos[2]),
+            )
+            .cloned()
+        })
+    };
+    let Some(claim) = claim else {
+        return Flow::Continue;
+    };
+    if !claim.container_protection
+        || claim.is_owner(&name)
+        || claim.is_member(&name)
+        || player
+            .permission_level(server)
+            .is_some_and(|level| level >= 2)
+    {
+        return Flow::Continue;
+    }
+    let Some(id) = block_id_at(server, player, event.click.pos) else {
+        return Flow::Continue;
+    };
+    if !is_container_block(&id) {
+        return Flow::Continue;
+    }
+    event.cancelled = true;
+    *event.cancellation_result = InteractionResult::SuccessServer;
+    Flow::Cancel
+}
+
+/// Buckets, fire tools and other block-targeted griefing items cannot be used
+/// by visitors while block protection is enabled.
+pub fn use_item_on_block(
+    state: &Mutex<ClaimState>,
+    host: HostSide<'_>,
+    event: &mut UseItemOnBlockEvent<'_>,
+) -> Flow {
+    let HostSide::Server(server) = host else {
+        return Flow::Continue;
+    };
+    let Some(player) = server.player(event.click.player) else {
+        return Flow::Continue;
+    };
+    let name = player.name(server).unwrap_or_default();
+    let dimension = player
+        .dimension(server)
+        .map(|value| value.to_string())
+        .unwrap_or_default();
+    let claim = {
+        let mut state = lock(state);
+        ensure(&mut state, server);
+        state.file.as_ref().and_then(|file| {
+            current_claim(
+                file,
+                &dimension,
+                f64::from(event.click.pos[0]),
+                f64::from(event.click.pos[2]),
+            )
+            .cloned()
+        })
+    };
+    let Some(claim) = claim else {
+        return Flow::Continue;
+    };
+    if !claim.block_protection
+        || claim.is_owner(&name)
+        || claim.is_member(&name)
+        || player
+            .permission_level(server)
+            .is_some_and(|level| level >= 2)
+    {
+        return Flow::Continue;
+    }
+    let Some(stack) = event.click.stack else {
+        return Flow::Continue;
+    };
+    let id = stack.item().id(server);
+    if id == "minecraft:bucket"
+        || id.ends_with("_bucket")
+        || matches!(id, "minecraft:flint_and_steel" | "minecraft:fire_charge")
+    {
+        event.cancelled = true;
+        *event.cancellation_result = InteractionResult::SuccessServer;
+        Flow::Cancel
+    } else {
+        Flow::Continue
+    }
+}
+
+/// PvP inside a claim follows the owner's toggle. The damage hook carries no
+/// dimension, so this is coordinate based like the city PvP check.
+pub fn living_incoming_damage(
+    state: &Mutex<ClaimState>,
+    level: &mut dyn LevelRandomHost,
+    event: &mut LivingIncomingDamageEvent<'_>,
+) -> Flow {
+    if event.kind != "minecraft:player" {
+        return Flow::Continue;
+    }
+    let attacker_is_player = level
+        .hit()
+        .and_then(|hit| hit.causing())
+        .is_some_and(|view| matches!(view.holder(), Holder::Player(_)));
+    if !attacker_is_player {
+        return Flow::Continue;
+    }
+    let pos = event.victim.position;
+    let x = pos[0];
+    let z = pos[2];
+    let protected = {
+        let state = lock(state);
+        state.file.as_ref().is_some_and(|file| {
+            file.claims.iter().any(|claim| {
+                claim.expires_at > now() && !claim.pvp && claim.contains(x, z)
+            })
+        })
+    };
+    if protected {
+        event.cancelled = true;
+        Flow::Cancel
+    } else {
+        Flow::Continue
+    }
+}
+
+fn dimension_name(dimension: LevelDimension) -> &str {
+    match dimension {
+        LevelDimension::Overworld => "minecraft:overworld",
+        LevelDimension::Nether => "minecraft:the_nether",
+        LevelDimension::End => "minecraft:the_end",
+        LevelDimension::Custom(key) => key.id(),
+    }
+}
+
+/// Fluid and fire cannot spread into a claim while block protection is on.
+pub fn block_spread(state: &Mutex<ClaimState>, _level: &dyn LevelHost, event: &mut BlockSpreadEvent<'_>) -> Flow {
+    let dimension = dimension_name(event.dimension);
+    let protected = {
+        let state = lock(state);
+        state.file.as_ref().is_some_and(|file| {
+            file.claims.iter().any(|claim| {
+                claim.dimension == dimension
+                    && claim.expires_at > now()
+                    && claim.block_protection
+                    && claim.contains(f64::from(event.to[0]), f64::from(event.to[2]))
+            })
+        })
+    };
+    if protected {
+        event.cancelled = true;
+        Flow::Cancel
+    } else {
+        Flow::Continue
+    }
 }
 
 pub fn break_block(
@@ -787,12 +1170,16 @@ pub fn server_tick(
         let Some(pos) = position(player, host) else {
             continue;
         };
+        let dimension = player
+            .dimension(host)
+            .map(|value| value.to_string())
+            .unwrap_or_default();
         let claim_info = {
             let mut state = lock(state);
             ensure(&mut state, host);
             let file = state.file.as_ref();
             let claim = file
-                .and_then(|file| current_claim(file, pos[0], pos[2]))
+                .and_then(|file| current_claim(file, &dimension, pos[0], pos[2]))
                 .cloned();
             let previous = state.last_claim.get(&player.uuid()).copied();
             if let Some(claim) = &claim {
@@ -809,11 +1196,14 @@ pub fn server_tick(
             claim.map(|claim| (claim, changed))
         };
         if let Some((claim, true)) = claim_info {
+            if !claim.actionbar {
+                continue;
+            }
             let name = player.name(host).unwrap_or_default();
             let message = if claim.is_owner(&name) || claim.is_member(&name) {
-                format!("你的领地 #{} · 同伙 {} 人", claim.id, claim.members.len())
+                format!("你的领地 {} · 同伙 {} 人", claim.label(), claim.members.len())
             } else {
-                format!("进入 {} 的领地 · 请勿破坏", claim.owner_name)
+                format!("进入 {} 的领地 {} · 请勿破坏", claim.owner_name, claim.label())
             };
             let text = styled("【领地】", "gold", true).append(styled(&message, "aqua", false));
             if let Err(error) = player.action_bar(host, text) {
@@ -837,6 +1227,7 @@ pub fn explosion_start(
         file.claims.iter().any(|claim| {
             claim.dimension == dimension
                 && claim.expires_at > now()
+                && claim.explosion_protection
                 && claim.contains(cx, cz)
         })
     });
@@ -861,7 +1252,11 @@ pub fn explosion_detonate(
         .map(|file| {
             file.claims
                 .iter()
-                .filter(|claim| claim.dimension == dimension && claim.expires_at > now())
+                .filter(|claim| {
+                    claim.dimension == dimension
+                        && claim.expires_at > now()
+                        && claim.explosion_protection
+                })
                 .map(|claim| (claim.min_x, claim.max_x, claim.min_z, claim.max_z))
                 .collect()
         })

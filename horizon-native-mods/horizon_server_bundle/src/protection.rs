@@ -6,10 +6,11 @@
 use crate::theme;
 use mod_api::text::TextStyle;
 use mod_api::{
-    BreakBlockEvent, EntityPlaceEvent, ExplosionDetonateEvent, ExplosionStartEvent,
-    FarmlandTrampleEvent, Flow, Holder, HostSide, Identifier, InteractionResult, LevelRandomHost,
-    LivingDestroyBlockEvent, LivingIncomingDamageEvent, LoopContext, ServerHost, ServerTickEvent,
-    ServerTickPhase, SignChangedEvent, Text, UseItemOnBlockEvent,
+    BlockSpreadEvent, BreakBlockEvent, EntityPlaceEvent, ExplosionDetonateEvent,
+    ExplosionStartEvent, FarmlandTrampleEvent, Flow, Holder, HostSide, InteractionResult,
+    LevelDimension, LevelHost, LevelRandomHost, LivingDestroyBlockEvent,
+    LivingIncomingDamageEvent, LoopContext, ServerHost, ServerTickEvent, ServerTickPhase,
+    SignChangedEvent, Text, UseItemOnBlockEvent,
 };
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
@@ -194,20 +195,30 @@ pub fn use_item_on_block(host: &mut HostSide<'_>, event: &mut UseItemOnBlockEven
     let Some(stack) = event.click.stack else {
         return Flow::Continue;
     };
-    let mut harmful = false;
-    for id in ["minecraft:lava_bucket", "minecraft:water_bucket"] {
-        if let Ok(identifier) = Identifier::parse(id) {
-            if let Some(key) = server.item_key(&identifier) {
-                harmful |= stack.item() == key;
-            }
-        }
-    }
+    let id = stack.item().id(server);
+    let harmful = id == "minecraft:bucket"
+        || id.ends_with("_bucket")
+        || matches!(id, "minecraft:flint_and_steel" | "minecraft:fire_charge");
     if !harmful {
         return Flow::Continue;
     }
     event.cancelled = true;
     *event.cancellation_result = InteractionResult::SuccessServer;
     Flow::Cancel
+}
+
+/// Fluid flow and fire spread may not enter a protected city, even when the
+/// source block was placed outside the city.
+pub fn block_spread(_level: &dyn LevelHost, event: &mut BlockSpreadEvent<'_>) -> Flow {
+    if event.dimension != LevelDimension::Overworld {
+        return Flow::Continue;
+    }
+    if in_protected(event.to[0], event.to[1], event.to[2]) {
+        event.cancelled = true;
+        Flow::Cancel
+    } else {
+        Flow::Continue
+    }
 }
 
 pub fn server_tick(

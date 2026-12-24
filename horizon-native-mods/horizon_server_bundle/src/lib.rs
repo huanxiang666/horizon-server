@@ -223,6 +223,10 @@ impl Hooks for ServerBundle {
         if matches!(flow, Flow::Cancel) {
             return flow;
         }
+        let flow = claims::right_click_block(&self.claims, host.reborrow(), event);
+        if matches!(flow, Flow::Cancel) {
+            return flow;
+        }
         let HostSide::Server(server) = host else { return Flow::Continue };
         menu::right_click_block(&self.menu, &self.auth, server, event)
     }
@@ -253,6 +257,10 @@ impl Hooks for ServerBundle {
             return flow;
         }
         let flow = protection::use_item_on_block(&mut host, event);
+        if matches!(flow, Flow::Cancel) {
+            return flow;
+        }
+        let flow = claims::use_item_on_block(&self.claims, host.reborrow(), event);
         if matches!(flow, Flow::Cancel) {
             return flow;
         }
@@ -305,12 +313,28 @@ impl Hooks for ServerBundle {
         auth::player_switch_hotbar_slot_pre(&self.auth, event)
     }
 
+    fn block_spread(
+        &self,
+        level: &dyn mod_api::LevelHost,
+        event: &mut mod_api::BlockSpreadEvent<'_>,
+    ) -> Flow {
+        let flow = protection::block_spread(level, event);
+        if matches!(flow, Flow::Cancel) {
+            return flow;
+        }
+        claims::block_spread(&self.claims, level, event)
+    }
+
     fn living_incoming_damage(
         &self,
         level: &mut dyn mod_api::LevelRandomHost,
         event: &mut mod_api::LivingIncomingDamageEvent<'_>,
     ) -> Flow {
-        protection::living_incoming_damage(level, event)
+        let flow = protection::living_incoming_damage(level, event);
+        if matches!(flow, Flow::Cancel) {
+            return flow;
+        }
+        claims::living_incoming_damage(&self.claims, level, event)
     }
 
     fn farmland_trample(

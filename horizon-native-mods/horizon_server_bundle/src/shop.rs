@@ -15,7 +15,17 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const SHOP_FILE: &str = "shops.json";
 const REACH: f64 = 5.0;
-const MAX_SHOPS_PER_CLAIM: usize = 8;
+const MAX_SHOPS_PER_CLAIM: usize = 20;
+const SHOP_LIFETIME: u64 = 30 * 86_400;
+const ACTIVITY_LIMIT: usize = 20;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct SaleRecord {
+    buyer: String,
+    price: i64,
+    at: u64,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Shop {
@@ -27,6 +37,10 @@ struct Shop {
     item: String,
     price: i64,
     created_at: u64,
+    #[serde(default)]
+    expires_at: u64,
+    #[serde(default)]
+    sales: Vec<SaleRecord>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -76,7 +90,23 @@ fn ensure(state: &mut ShopState, host: &mut dyn ServerHost) {
             }
             let max_id = file.shops.iter().map(|shop| shop.id).max().unwrap_or(0);
             file.next_id = file.next_id.max(max_id + 1);
+            for shop in &mut file.shops {
+                if shop.created_at == 0 {
+                    shop.created_at = now();
+                }
+                if shop.expires_at == 0 {
+                    shop.expires_at = shop.created_at.saturating_add(SHOP_LIFETIME);
+                }
+            }
+            let shops = file.shops.clone();
             state.file = Some(file);
+            // Existing signs written by older builds contained JSON strings.
+            // Rewrite them once with SNBT text components so they read cleanly.
+            for shop in &shops {
+                if let Some(level) = host.level(&shop.dimension) {
+                    refresh_sign(host, level, shop);
+                }
+            }
         }
         Err(error) => {
             log::error!("shop: {error}");
@@ -132,26 +162,36 @@ fn stock_count(host: &mut dyn ServerHost, level: mod_api::LevelRef, pos: [i32; 3
     total
 }
 
-fn nbt_string(value: &str) -> String {
-    format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
+fn snbt_text(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn sign_component(text: &str, color: &str, bold: bool) -> String {
+    let mut out = format!("{{text:\"{}\",color:\"{}\"", snbt_text(text), color);
+    if bold {
+        out.push_str(",bold:1b");
+    }
+    out.push('}');
+    out
 }
 
 fn sign_nbt(shop: &Shop, stock: Option<u32>) -> String {
     let item = shop.item.strip_prefix("minecraft:").unwrap_or(&shop.item);
-    let line1 = serde_json::json!({"text": "箱子商店", "color": "gold", "bold": true}).to_string();
-    let line2 = serde_json::json!({"text": item, "color": "aqua"}).to_string();
-    let line3 = serde_json::json!({"text": format!("{} 金币", shop.price), "color": "yellow"}).to_string();
-    let line4 = match stock {
-        Some(0) => serde_json::json!({"text": "已售罄", "color": "red"}).to_string(),
-        Some(count) => serde_json::json!({"text": format!("库存 {}", count), "color": "green"}).to_string(),
-        None => serde_json::json!({"text": shop.owner_name.clone(), "color": "gray"}).to_string(),
+    let line1 = sign_component("箱子商店", "gold", true);
+    let line2 = sign_component(item, "aqua", false);
+    let line3 = sign_component(&format!("{} 金币/个", shop.price), "yellow", false);
+    let line4 = if shop.expires_at != 0 && shop.expires_at <= now() {
+        sign_component("已过期", "red", false)
+    } else {
+        match stock {
+            Some(0) => sign_component("已售罄", "red", false),
+            Some(count) => sign_component(&format!("库存 {count}"), "green", false),
+            None => sign_component(&shop.owner_name, "gray", false),
+        }
     };
     format!(
         "{{front_text:{{messages:[{},{},{},{}]}}}}",
-        nbt_string(&line1),
-        nbt_string(&line2),
-        nbt_string(&line3),
-        nbt_string(&line4)
+        line1, line2, line3, line4
     )
 }
 
@@ -297,6 +337,7 @@ fn create(
         .filter(|shop| {
             shop.owner_name.eq_ignore_ascii_case(&name)
                 && shop.dimension == dim
+                && shop.expires_at > now()
                 && shop.pos[0] >= bounds.0
                 && shop.pos[0] <= bounds.1
                 && shop.pos[2] >= bounds.2
@@ -318,6 +359,8 @@ fn create(
         item: item.clone(),
         price,
         created_at: now(),
+        expires_at: now() + SHOP_LIFETIME,
+        sales: Vec::new(),
     };
     file.shops.push(shop.clone());
     if let Err(error) = save(&mut state, host) {
@@ -339,6 +382,50 @@ fn create(
         host,
         format!("箱子商店 #{id} 已创建：{item}，每件 {price} 金币。牌子和悬浮物品已生成。"),
     );
+}
+
+fn record_sale(
+    state: &Mutex<ShopState>,
+    host: &mut dyn ServerHost,
+    shop: &Shop,
+    buyer_name: &str,
+) {
+    let mut state = lock(state);
+    ensure(&mut state, host);
+    let Some(file) = state.file.as_mut() else {
+        return;
+    };
+    let Some(entry) = file.shops.iter_mut().find(|entry| entry.id == shop.id) else {
+        return;
+    };
+    entry.sales.push(SaleRecord {
+        buyer: buyer_name.to_string(),
+        price: shop.price,
+        at: now(),
+    });
+    if entry.sales.len() > ACTIVITY_LIMIT {
+        let excess = entry.sales.len() - ACTIVITY_LIMIT;
+        entry.sales.drain(0..excess);
+    }
+    if let Err(error) = save(&mut state, host) {
+        log::warn!("shop: activity save failed: {error}");
+    }
+}
+
+fn notify_owner(host: &mut dyn ServerHost, shop: &Shop, buyer_name: &str) {
+    let message = format!(
+        "你的箱子商店 #{} 卖出 {} ×1，收入 {} 金币（买家 {}）。",
+        shop.id, shop.item, shop.price, buyer_name
+    );
+    for player in host.players().server_players() {
+        if player
+            .name(host)
+            .is_some_and(|name| name.eq_ignore_ascii_case(&shop.owner_name))
+        {
+            let _ = player.tell(host, Text::literal(message.clone()));
+            break;
+        }
+    }
 }
 
 fn buy(
@@ -368,6 +455,13 @@ fn buy(
     let Some(shop) = shop else {
         return false;
     };
+    if shop.expires_at != 0 && shop.expires_at <= now() {
+        tell(buyer, host, "这个箱子商店已过期，请让店主续期或拆除。");
+        if let Some(level) = buyer.level(host) {
+            refresh_sign(host, level, &shop);
+        }
+        return true;
+    }
     let pos = shop.pos;
     let buyer_name = buyer.name(host).unwrap_or_default();
     if shop.owner_name.eq_ignore_ascii_case(&buyer_name) {
@@ -416,6 +510,8 @@ fn buy(
         Ok(Some(stack)) => {
             let _ = buyer.give_stack(host, stack);
             tell(buyer, host, format!("购买成功：{} ×1，花费 {} 金币。", shop.item, shop.price));
+            record_sale(state, host, &shop, &buyer_name);
+            notify_owner(host, &shop, &buyer_name);
             refresh_sign(host, level, &shop);
         }
         _ => {
@@ -424,6 +520,84 @@ fn buy(
         }
     }
     true
+}
+
+fn expiry_label(shop: &Shop) -> String {
+    if shop.expires_at == 0 {
+        return "有效期未知".to_string();
+    }
+    let remaining = shop.expires_at.saturating_sub(now());
+    if remaining == 0 {
+        "已过期".to_string()
+    } else {
+        format!("剩余 {} 天", (remaining + 86_399) / 86_400)
+    }
+}
+
+fn renew(state: &Mutex<ShopState>, host: &mut dyn ServerHost, player: PlayerRef, id: u64) {
+    let name = player.name(host).unwrap_or_default();
+    let dim = dimension(player, host);
+    let Some(level) = player.level(host) else { return };
+    let mut state = lock(state);
+    ensure(&mut state, host);
+    let Some(file) = state.file.as_mut() else { return };
+    let Some(shop) = file
+        .shops
+        .iter_mut()
+        .find(|shop| shop.id == id && shop.owner_name.eq_ignore_ascii_case(&name) && shop.dimension == dim)
+    else {
+        tell(player, host, "没有找到你的这个商店。");
+        return;
+    };
+    shop.expires_at = shop.expires_at.max(now()) + SHOP_LIFETIME;
+    let expires = shop.expires_at;
+    let snapshot = shop.clone();
+    if let Err(error) = save(&mut state, host) {
+        tell(player, host, error);
+        return;
+    }
+    drop(state);
+    refresh_sign(host, level, &snapshot);
+    tell(
+        player,
+        host,
+        format!(
+            "箱子商店 #{id} 已续期 30 天，剩余约 {} 天。",
+            expires.saturating_sub(now()) / 86_400
+        ),
+    );
+}
+
+fn activity(
+    state: &Mutex<ShopState>,
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+    only_id: Option<u64>,
+) {
+    let name = player.name(host).unwrap_or_default();
+    let dim = dimension(player, host);
+    let mut state = lock(state);
+    ensure(&mut state, host);
+    let Some(file) = state.file.as_ref() else { return };
+    let mut lines = Vec::new();
+    for shop in file.shops.iter().filter(|shop| {
+        shop.owner_name.eq_ignore_ascii_case(&name)
+            && shop.dimension == dim
+            && only_id.is_none_or(|id| id == shop.id)
+    }) {
+        for sale in shop.sales.iter().rev().take(5) {
+            lines.push(format!(
+                "#{} {} ×1 · {} 金币（买家 {}）",
+                shop.id, shop.item, sale.price, sale.buyer
+            ));
+        }
+    }
+    if lines.is_empty() {
+        tell(player, host, "最近没有交易记录。");
+    } else {
+        lines.truncate(12);
+        tell(player, host, format!("最近交易：{}", lines.join(" | ")));
+    }
 }
 
 fn remove(state: &Mutex<ShopState>, host: &mut dyn ServerHost, player: PlayerRef, id: u64) {
@@ -462,7 +636,16 @@ fn list(state: &Mutex<ShopState>, host: &mut dyn ServerHost, player: PlayerRef) 
         .shops
         .iter()
         .filter(|shop| shop.owner_name.eq_ignore_ascii_case(&name) && shop.dimension == dim)
-        .map(|shop| format!("#{} {} 每件 {} 金币 @ {:?}", shop.id, shop.item, shop.price, shop.pos))
+        .map(|shop| {
+            format!(
+                "#{} {} 每件 {} 金币（{}）@ {:?}",
+                shop.id,
+                shop.item,
+                shop.price,
+                expiry_label(shop),
+                shop.pos
+            )
+        })
         .collect();
     if lines.is_empty() {
         tell(player, host, "你还没有箱子商店。");
@@ -546,10 +729,18 @@ pub fn registered_player_command(
             None => tell(player, host, "用法：/shop remove <编号>"),
         },
         Some("list") => list(state, host, player),
+        Some("renew") | Some("续期") => match parts.get(2).and_then(|value| value.parse::<u64>().ok()) {
+            Some(id) => renew(state, host, player, id),
+            None => tell(player, host, "用法：/shop renew <编号>"),
+        },
+        Some("activity") | Some("log") => {
+            let id = parts.get(2).and_then(|value| value.parse::<u64>().ok());
+            activity(state, host, player, id)
+        }
         _ => tell(
             player,
             host,
-            "用法：/shop create <价格> | /shop list | /shop remove <编号>；右键别人商店的箱子购买。",
+            "用法：/shop create <价格> | /shop list | /shop renew <编号> | /shop remove <编号> | /shop activity [编号]；右键别人商店的箱子购买。",
         ),
     }
     Flow::Cancel

@@ -167,7 +167,7 @@ fn open_menu(
         &[tr(&lang, "回到你的家", "Teleport to your home"), tr(&lang, "/sethome 设置新家", "/sethome to set a home")]);
     items[12] = item(host, "minecraft:gold_ingot",
         tr(&lang, "金币", "Coins"), theme::GOLD,
-        &[tr(&lang, "查看余额", "Check your balance"), tr(&lang, "/pay <玩家> <金额>", "/pay <player> <amount>")]);
+        &[tr(&lang, "点击或输入 /money 查询余额", "Click or run /money to check balance"), tr(&lang, "/pay <玩家> <金额>", "/pay <player> <amount>")]);
     items[13] = item(host, "minecraft:chest",
         tr(&lang, "箱子商店", "Chest Shops"), theme::GOLD,
         &[tr(&lang, "看着领地内的箱子输入", "Look at a chest in your claim"),
@@ -179,7 +179,7 @@ fn open_menu(
           tr(&lang, "点击打开奖池菜单", "Click to open the prize menu")]);
     items[15] = item(host, "minecraft:ender_pearl",
         tr(&lang, "随机传送 RTP", "Random Teleport (RTP)"), theme::PINK,
-        &[tr(&lang, "随机传送 ±3000 格", "Teleport within ±3000 blocks"),
+        &[tr(&lang, "点击或输入 /rtp 随机传送 ±3000 格", "Click or run /rtp within ±3000 blocks"),
           tr(&lang, "冷却 60 秒", "60 second cooldown")]);
     items[16] = item(host, "minecraft:recovery_compass",
         tr(&lang, "死亡返回 /back", "Death Return /back"), theme::RED,
